@@ -155,8 +155,7 @@ class ProfileStore(private val context: Context) {
             splitApps = prefs[Keys.splitApps]
                 ?.split(',')
                 ?.filter { it.isNotBlank() }
-                ?.toSet()
-                ?: emptySet(),
+                ?: emptyList(),
             dnsServers = prefs[Keys.dns] ?: "",
             team = prefs[Keys.team] ?: "",
             teamAuth = prefs[Keys.teamAuth]
@@ -191,8 +190,7 @@ class ProfileStore(private val context: Context) {
             blockedApps = prefs[Keys.blockedApps]
                 ?.split(',')
                 ?.filter { it.isNotBlank() }
-                ?.toSet()
-                ?: emptySet(),
+                ?: emptyList(),
             upstreamProxy = prefs[Keys.upstreamProxy] ?: "",
             routeSniff = prefs[Keys.routeSniff] ?: true,
             routeSniffMs = prefs[Keys.routeSniffMs] ?: 0,

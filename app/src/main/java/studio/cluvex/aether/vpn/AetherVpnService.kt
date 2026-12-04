@@ -185,7 +185,9 @@ class AetherVpnService : VpnService() {
         AetherController.setState(ConnectionState.Launching)
         updateNotification(getString(R.string.state_analyzing))
         val fingerprint = SmartAuto.fingerprint(this)
-        val plan = SmartAuto.buildPlan(userProfile, fingerprint)
+        val plan = SmartAuto.buildPlan(userProfile, fingerprint).map {
+            AutoCandidate(it.profile, it.profile.connectTimeoutMs(), it.name)
+        }
         return runLadder(plan, getString(R.string.err_auto_failed))
     }
 

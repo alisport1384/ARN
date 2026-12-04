@@ -27,6 +27,13 @@ import studio.cluvex.aether.model.Noize
 import studio.cluvex.aether.model.Protocol
 import studio.cluvex.aether.model.ScanMode
 
+/** Legacy strategy candidate wrapper retained for compatibility with [studio.cluvex.aether.vpn.AetherVpnService]. */
+data class AutoCandidate(
+    val profile: ConnectionProfile,
+    val timeoutMs: Long,
+    val label: String,
+)
+
 /**
  * Rewritten Smart Auto / DPI Fingerprinter (Aether 1.7.0).
  *

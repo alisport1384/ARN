@@ -86,5 +86,18 @@
 - بررسی سینتکس اسکریپت‌ها با `bash -n` و `python3 -m py_compile` بدون خطا پاس شد.
 - تمام فایل‌های XML اندروید با پارسر `xml.etree.ElementTree` بررسی و تأیید شدند.
 - تمام ۲۷ فایل Kotlin ویرایش/اضافه‌شده با تحلیل‌گر لکسیکال (حذف کامنت‌ها، رشته‌های چندخطی و شناسه‌های Backtick) از نظر توازن کامل پرانتزها و آکولادها و عدم وجود ایمپورت تکراری یا API ناسازگار با `minSdk = 24` تأیید شدند.
-- **وضعیت:** **تأیید شد** — آماده کامیت، پوش و مانیتورینگ بیلد دو معماری در GitHub Actions.
+- **وضعیت:** **تأیید شد**.
+
+### فعالیت ۶: اجرای اول GitHub Actions (`Run #47425816503` - کامیت `6932abe`) و ریشه‌یابی خطا
+- **نتیجه مراحل بومی (Native):** مراحل `Stage prebuilt natives (both ABIs)`، اجرای `patch-engine-dependencies.py` و کامپایل `Build Aether native cores` (برای هر دو معماری `arm64-v8a` و `armeabi-v7a`)، `Build Xray core` و `Verify natives for every shipped ABI` همگی در تلاش اول **کاملاً سبز (`success`)** شدند.
+- **مورد شکست‌خورده:** مرحله ۱۶ (`Unit tests` -> تسک `:app:compileDebugKotlin`) با ۲ خطای کامپایل مواجه شد:
+  1. **`ProfileStore.kt` (خطوط ۱۵۵ و ۱۹۱):**
+     - **علت اصلی (Root Cause):** در مدل جدید `ConnectionProfile` در آپ‌استریم، فیلدهای `splitApps` و `blockedApps` از نوع `Set<String>` بودند، اما در `ARN4` (`Profile.kt`) برای سازگاری با کدهای قبلی از نوع `List<String>` تعریف شده بودند؛ در حالی که `ProfileStore.kt` خروجی را با `.toSet() ?: emptySet()` برمی‌گرداند.
+     - **رفع قطعی:** تبدیل `.toSet() ?: emptySet()` به `?: emptyList()` در هر دو فیلد.
+  2. **`AetherVpnService.kt` (خطوط ۲۵ و ۱۸۸):**
+     - **علت اصلی (Root Cause):** فایل غیرفعال `studio/cluvex/aether/vpn/AetherVpnService.kt` (که در مانیفست ثبت نشده اما در درخت سورس `src/main/java` توسط Kotlin کامپایل می‌شود) به کلاس قدیمی `AutoCandidate` و خروجی قدیمی `SmartAuto.buildPlan` وابسته بود که در بازنویسی ۱.۷.۰ با `SmartAuto.Attempt` جایگزین شده بود.
+     - **رفع قطعی:** بازگرداندن کلاس سازگاری `AutoCandidate` در `SmartAuto.kt` و نگاشت خروجی `SmartAuto.buildPlan` به `AutoCandidate` در `AetherVpnService.kt`.
+- **نکته کلیدی درباره همه ۱۴۷ فایل دیگر:** کامپایلر Kotlin کل ۱۴۹ فایل اصلی پروژه را در یک گذر بررسی کرد و در هیچ‌یک از فایل‌های جدید یا تغییریافته دیگر (`EmbeddedAetherRuntime`, `AdvancedPanel`, `MainActivity`, `CleanIpScanner`, `XrayCleanIpUpdater`, `DpiBrain`, `EngineReadiness`, `LiveDataProof`, `IdentityVault` و غیره) کوچک‌ترین خطایی وجود نداشت.
+- **وضعیت:** **ریشه‌یابی و رفع شد** — در حال پوش کامیت اصلاحی و مانیتورینگ بیلد نهایی.
+
 
