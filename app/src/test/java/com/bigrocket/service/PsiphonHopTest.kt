@@ -142,4 +142,23 @@ class PsiphonHopTest {
         assertTrue(ExitRegions.values.contains("DE"))
         assertTrue(ExitRegions.values.all { it.isEmpty() || PsiphonHop.sanitizedRegion(it) == it })
     }
+
+    @Test
+    fun `gool modern and classic flags coexist with psiphon hop`() {
+        val modern = ConnectionProfile(
+            protocol = Protocol.GOOL,
+            goolMode = studio.cluvex.aether.model.GoolMode.MODERN,
+            psiphonHop = true,
+        )
+        assertTrue(modern.toArgs().contains("--gool"))
+        assertTrue(modern.toArgs().contains("--psiphon"))
+
+        val classic = ConnectionProfile(
+            protocol = Protocol.GOOL,
+            goolMode = studio.cluvex.aether.model.GoolMode.CLASSIC,
+            psiphonHop = true,
+        )
+        assertTrue(classic.toArgs().contains("--gool-classic"))
+        assertTrue(classic.toArgs().contains("--psiphon"))
+    }
 }

@@ -49,6 +49,7 @@ import studio.cluvex.aether.core.ShareBridge
 import studio.cluvex.aether.model.ConnectionProfile
 import studio.cluvex.aether.model.CoreLogLevel
 import studio.cluvex.aether.model.EndpointMode
+import studio.cluvex.aether.model.GoolMode
 import studio.cluvex.aether.model.IpVersion
 import studio.cluvex.aether.model.Noize
 import studio.cluvex.aether.model.Protocol
@@ -131,6 +132,23 @@ fun AdvancedPanel(
                         label = { protocolLabel(it) },
                         enabled = enabled,
                     )
+                    if (profile.protocol == Protocol.GOOL) {
+                        Spacer(Modifier.height(12.dp))
+                        SettingLabel("حالت Gool (هسته 2.4.0)")
+                        SegmentedSelector(
+                            options = GoolMode.entries,
+                            selected = profile.goolMode,
+                            onSelect = { onProfileChange(profile.copy(goolMode = it)) },
+                            label = {
+                                when (it) {
+                                    GoolMode.MODERN -> "Modern (MASQUE)"
+                                    GoolMode.CLASSIC -> "Classic (WG)"
+                                }
+                            },
+                            enabled = enabled,
+                        )
+                        HelperText("حالت Modern تانل WireGuard را درون MASQUE (QUIC یا HTTP/2) حمل می‌کند؛ Classic دو لایه WireGuard روی UDP است.")
+                    }
                     Spacer(Modifier.height(16.dp))
 
                     SettingLabel(stringResource(R.string.scan_mode))
@@ -243,6 +261,18 @@ fun AdvancedPanel(
                         enabled = enabled,
                         onChange = { onProfileChange(profile.copy(ech = it)) },
                     )
+                    if (profile.ech) {
+                        LtrOutlinedTextField(
+                            value = profile.echConfig,
+                            onValueChange = { onProfileChange(profile.copy(echConfig = it)) },
+                            enabled = enabled,
+                            singleLine = true,
+                            label = { Text("ECHConfigList (Base64 اختیاری)") },
+                            placeholder = { Text("خالی = دریافت خودکار (auto)") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
                     ToggleRow(
                         title = stringResource(R.string.masque_http2),
                         description = stringResource(R.string.masque_http2_desc),
@@ -257,6 +287,15 @@ fun AdvancedPanel(
                         enabled = enabled,
                         onChange = { onProfileChange(profile.copy(quickReconnect = it)) },
                     )
+                    if (profile.quickReconnect) {
+                        ToggleRow(
+                            title = "فقط گیت‌وی کم‌تأخیر در اتصال سریع",
+                            description = "رد کردن اندپوینت ذخیره‌شده اگر پینگ بالا باشد (پیشنهاد: خاموش در شبکه‌های دارای اختلال)",
+                            checked = profile.fastEndpointOnly,
+                            enabled = enabled,
+                            onChange = { onProfileChange(profile.copy(fastEndpointOnly = it)) },
+                        )
+                    }
 
                     // ---------- DNS inside the tunnel (engine v1.5.0) ----------
                     SettingLabel(stringResource(R.string.dns_label))
@@ -646,6 +685,127 @@ fun AdvancedPanel(
                         onSelect = { onProfileChange(profile.copy(coreLogLevel = it)) },
                         label = { it.name },
                         enabled = enabled,
+                    )
+
+                    // ---------- Core 2.4.0 / Aether 1.7.0 TLS & API ----------
+                    SectionHeader("تنظیمات پیشرفته TLS 1.3 و API (هسته 2.4.0)")
+                    HelperText("دروازه هوشمند داده واقعی (LiveDataProof) و مغز ضد DPI (DpiBrain) در نسخه 1.7.0 همیشه فعال هستند. گزینه‌های زیر فقط در صورت نیاز تخصصی تغییر داده شوند.")
+                    Spacer(Modifier.height(8.dp))
+
+                    ToggleRow(
+                        title = "بررسی گواهی TLS گیت‌وی (--tls-verify)",
+                        description = "الزام تطابق زنجیره گواهی در اتصال MASQUE",
+                        checked = profile.tlsVerify,
+                        enabled = enabled,
+                        onChange = { onProfileChange(profile.copy(tlsVerify = it)) },
+                    )
+                    ToggleRow(
+                        title = "غیرفعال‌سازی TLS GREASE (--disable-grease)",
+                        description = "حذف مقادیر GREASE از ClientHello در صورت حساسیت فایروال",
+                        checked = profile.disableGrease,
+                        enabled = enabled,
+                        onChange = { onProfileChange(profile.copy(disableGrease = it)) },
+                    )
+                    LtrOutlinedTextField(
+                        value = profile.apiAddress,
+                        onValueChange = { onProfileChange(profile.copy(apiAddress = it)) },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("آدرس جایگزین API ثبت‌نام WARP") },
+                        placeholder = { Text("162.159.192.1:443") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tlsCiphers,
+                        onValueChange = { onProfileChange(profile.copy(tlsCiphers = it)) },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("سایفرهای TLS (--tls-ciphers)") },
+                        placeholder = { Text("پیش‌فرض موتور") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tls24.masqueSni,
+                        onValueChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(masqueSni = it)))
+                        },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("MASQUE SNI (AETHER_MASQUE_SNI)") },
+                        placeholder = { Text("consumer-masque.cloudflareclient.com") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tls24.apiSni,
+                        onValueChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(apiSni = it)))
+                        },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("API SNI (AETHER_API_SNI)") },
+                        placeholder = { Text("api.cloudflareclient.com") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tls24.apiHost,
+                        onValueChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(apiHost = it)))
+                        },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("API Host Header (AETHER_API_HOST)") },
+                        placeholder = { Text("api.cloudflareclient.com") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tls24.tlsKeyShares,
+                        onValueChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(tlsKeyShares = it)))
+                        },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("TLS Key Shares (AETHER_TLS_KEY_SHARES)") },
+                        placeholder = { Text("X25519,P-256") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LtrOutlinedTextField(
+                        value = profile.tls24.tlsAlps,
+                        onValueChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(tlsAlps = it)))
+                        },
+                        enabled = enabled,
+                        singleLine = true,
+                        label = { Text("TLS ALPS (AETHER_TLS_ALPS)") },
+                        placeholder = { Text("h3,h2 یا off") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    ToggleRow(
+                        title = "فعال‌سازی ECH GREASE",
+                        description = "ارسال افزونه ECH GREASE زمانی که ECH واقعی خاموش است",
+                        checked = profile.tls24.enableEchGrease,
+                        enabled = enabled,
+                        onChange = {
+                            onProfileChange(profile.copy(tls24 = profile.tls24.copy(enableEchGrease = it)))
+                        },
+                    )
+                    ToggleRow(
+                        title = "ترتیب ثابت افزونه‌های ClientHello",
+                        description = "غیرفعال‌سازی جابه‌جایی تصادفی افزونه‌های TLS (AETHER_DISABLE_EXTENSION_PERMUTATION)",
+                        checked = profile.tls24.disableExtensionPermutation,
+                        enabled = enabled,
+                        onChange = {
+                            onProfileChange(
+                                profile.copy(
+                                    tls24 = profile.tls24.copy(disableExtensionPermutation = it),
+                                ),
+                            )
+                        },
                     )
 
                     // ---------- Reset ----------

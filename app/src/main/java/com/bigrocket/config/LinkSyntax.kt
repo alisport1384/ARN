@@ -126,11 +126,29 @@ internal object LinkSyntax {
  * java.util.Base64 needs API 26 and BigRocket's minSdk is 24.
  */
 internal object LooseBase64 {
+    private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     private val REVERSE = IntArray(128) { -1 }.also { table ->
-        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        for (i in alphabet.indices) table[alphabet[i].code] = i
+        for (i in ALPHABET.indices) table[ALPHABET[i].code] = i
         table['-'.code] = 62
         table['_'.code] = 63
+    }
+
+    fun encode(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else 0
+            val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else 0
+            val triple = (b0 shl 16) or (b1 shl 8) or b2
+            sb.append(ALPHABET[(triple ushr 18) and 0x3F])
+            sb.append(ALPHABET[(triple ushr 12) and 0x3F])
+            sb.append(if (i + 1 < bytes.size) ALPHABET[(triple ushr 6) and 0x3F] else '=')
+            sb.append(if (i + 2 < bytes.size) ALPHABET[triple and 0x3F] else '=')
+            i += 3
+        }
+        return sb.toString()
     }
 
     fun decode(text: String): ByteArray? {

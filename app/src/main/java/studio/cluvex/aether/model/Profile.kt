@@ -4,6 +4,13 @@ package studio.cluvex.aether.model
 /** Transport protocol, mapped 1:1 to the desktop app's CLI flags. */
 enum class Protocol { AUTO, MASQUE, WIREGUARD, GOOL, MIM }
 
+/**
+ * Core 2.4.0 Gool transport variant:
+ *  - [MODERN]  (`--gool`): WireGuard tunnel carried inside MASQUE (HTTP/3 or HTTP/2).
+ *  - [CLASSIC] (`--gool-classic`): legacy WireGuard-in-WireGuard UDP double hop.
+ */
+enum class GoolMode { MODERN, CLASSIC }
+
 /** Endpoint scanning strategy. IRONCLAD added in engine v1.3.0. */
 enum class ScanMode { TURBO, BALANCED, THOROUGH, STEALTH, IRONCLAD }
 
@@ -228,6 +235,17 @@ data class ConnectionProfile(
      */
     val psiphonRegion: String = "",
 
+    // ---- Aether 1.7.0 / Core 2.4.0 additions ----
+    val goolMode: GoolMode = GoolMode.MODERN,
+    val echConfig: String = "",
+    val fastEndpointOnly: Boolean = false,
+    val tlsVerify: Boolean = false,
+    val apiAddress: String = "",
+    val tlsCiphers: String = "",
+    val disableGrease: Boolean = false,
+    val tls24: Tls24Options = Tls24Options(),
+    val chainedStage: Boolean = false,
+
 ) {
     /** True when a Zero Trust organization is configured and usable. */
     val hasTeam: Boolean
@@ -248,10 +266,7 @@ data class ConnectionProfile(
             Protocol.AUTO -> { /* resolved by SmartAuto before launch */ }
             Protocol.MASQUE -> args += "--masque"
             Protocol.WIREGUARD -> args += "--wg"
-            // Core 2.4.0 redefined `--gool` (MASQUE outer hop, WireGuard identity inside).
-            // BigRocket's GOOL is the original WireGuard-in-WireGuard, which is now
-            // `--gool-classic`; this keeps GOOL's behaviour identical across the upgrade.
-            Protocol.GOOL -> args += "--gool-classic"
+            Protocol.GOOL -> args += if (goolMode == GoolMode.CLASSIC) "--gool-classic" else "--gool"
             // MIM = MASQUE-in-MASQUE, new in engine core 2.0.0: two nested MASQUE
             // hops (the MASQUE counterpart to GOOL's two nested WireGuard hops).
             Protocol.MIM -> args += "--mim"
@@ -289,7 +304,7 @@ data class ConnectionProfile(
         }
 
         if (fragment) args += "--fragment"
-        if (ech) { args += "--ech"; args += "auto" }
+        if (ech) { args += "--ech"; args += (sanitizedEchConfig() ?: "auto") }
         if (keepalive > 0) { args += "--keepalive"; args += keepalive.toString() }
 
         // ---- engine v1.5.0 ----
@@ -325,6 +340,10 @@ data class ConnectionProfile(
             sanitizedRange(fragmentDelay)?.let { args += "--fragment-delay"; args += it }
         }
         sanitizedTlsGroups()?.let { args += "--tls-groups"; args += it }
+        if (tlsVerify) args += "--tls-verify"
+        sanitizedApiAddress()?.let { args += "--api-address"; args += it }
+        sanitizedTlsCiphers()?.let { args += "--tls-ciphers"; args += it }
+        if (disableGrease) args += "--disable-grease"
         if (validateSecs > 0) { args += "--validate-secs"; args += validateSecs.coerceIn(1, 3600).toString() }
         if (reconnectSecs > 0) { args += "--reconnect-secs"; args += reconnectSecs.coerceIn(1, 600).toString() }
         if (noProfileRetry) args += "--no-profile-retry"
@@ -411,8 +430,19 @@ data class ConnectionProfile(
             put("AETHER_WG_RECONNECT_SECS", reconnectSecs.coerceIn(1, 600).toString())
         }
         if (noProfileRetry) put("AETHER_WG_NO_PROFILE_RETRY", "1")
+        if (fastEndpointOnly) {
+            put("AETHER_QUICK_RECONNECT_MAX_RTT_MS", if (chainedStage) "220" else "320")
+        }
         sanitizedTlsGroups()?.let { put("AETHER_TLS_GROUPS", it) }
-        if (coreLogLevel != CoreLogLevel.WARN) put("AETHER_LOG_LEVEL", coreLogLevel.raw)
+        if (coreLogLevel != CoreLogLevel.WARN) {
+            put("AETHER_LOG_LEVEL", coreLogLevel.raw)
+            if (coreLogLevel == CoreLogLevel.OFF || coreLogLevel == CoreLogLevel.ERROR) {
+                // Keep aether::socks at info so EngineReadiness always sees the
+                // "[+] socks5 server listening on" readiness marker immediately.
+                put("RUST_LOG", "${coreLogLevel.raw},aether::socks=info")
+            }
+        }
+        putAll(tls24.toEnv())
 
         // ---- engine v1.7.0 (1.2.6) ----
         //
@@ -491,6 +521,15 @@ data class ConnectionProfile(
     private fun sanitizedTlsGroups(): String? =
         tlsGroups.trim().takeIf { it.matches(Regex("^[A-Za-z0-9:_-]{1,64}$")) }
 
+    fun sanitizedEchConfig(): String? =
+        echConfig.trim().replace(" ", "").takeIf { it.matches(ECH_CONFIG_RE) }
+
+    fun sanitizedApiAddress(): String? =
+        apiAddress.trim().takeIf { it.matches(API_ADDRESS_RE) }
+
+    fun sanitizedTlsCiphers(): String? =
+        tlsCiphers.trim().replace(" ", "").takeIf { it.matches(TLS_CIPHERS_RE) }
+
     /**
      * The Psiphon exit region as the engine accepts it, or null for automatic.
      *
@@ -528,5 +567,15 @@ data class ConnectionProfile(
 
         /** One routing-rule token: no comma, no whitespace, no shell metacharacters. */
         private val RULE_ENTRY = Regex("^[A-Za-z0-9_.:/*\\-\\[\\]^\$+?()|{}\\\\]{1,200}$")
+
+        /** Base64 / URL-safe-base64 ECHConfigList blob. */
+        private val ECH_CONFIG_RE = Regex("^[A-Za-z0-9+/=_-]{16,2048}$")
+
+        /** `host`, `host:port`, `ip:port` or `[ipv6]:port` for `--api-address`. */
+        private val API_ADDRESS_RE =
+            Regex("^(?:\\[[0-9A-Fa-f:]{2,45}]|[A-Za-z0-9._-]{1,253})(?::\\d{1,5})?$")
+
+        /** Colon- or comma-separated BoringSSL cipher list. */
+        private val TLS_CIPHERS_RE = Regex("^[A-Za-z0-9_.,:+\\-@]{1,512}$")
     }
 }

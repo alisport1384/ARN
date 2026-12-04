@@ -1,0 +1,90 @@
+# Activity and Checkpoint Report
+
+## ۱. چک‌پوینت کامل درخواست کاربر و نقشه تصمیم‌گیری مرحله‌به‌مرحله (Master Checkpoint)
+
+### خلاصه درخواست کاربر
+1. **ریپوی هدف کاربر:** `https://github.com/alisport1384/ARN4` (پروژه BigRocket که هسته Aether درون آن یکپارچه شده است).
+2. **ریپوی مرجع آپ‌استریم:** `https://github.com/QW-AI-Code/Aether` و صفحه ریلیزهای آن (`v1.7.0-build.26` نسبت به نسخه پایه قبلی پروژه یعنی `v1.6.0-build.25`).
+3. **اعمال تغییرات جدید هسته و لایه Aether:** استخراج دقیق تمام تغییرات میان نسخه پایه قبلی پروژه و آخرین ریلیز آپ‌استریم (`v1.7.0-build.26` - کامیت `d957246`) و اعمال آن‌ها در `ARN4`.
+4. **شرط حیاتی عدم اختلال در اتصال:** بررسی تک‌تک تغییرات با **مثال نقض (Counterexample)** در برابر معماری اختصاصی BigRocket (شامل زنجیره دو رادیویی Bonding، `AddressTunnel`، `VirtualSeparator`، `PsiphonHop`، `XrayPsiphonHop`، `UpstreamSupervisor` و هر ۵ حالت مسیریابی `Direct`, `Direct+Aether`, `Direct+Xray`, `Direct+Aether+Xray`, `Direct+Xray+Aether`) تا هیچ تغییری باعث قطع یا اختلال اتصال نشود.
+5. **بررسی ویژگی‌های جدید Aether 1.7.0:** تحلیل تک‌تک ویژگی‌های جدید اضافه‌شده در Aether تا نسخه `1.7.0`، آزمون رد با مثال نقض، افزودن تمام ویژگی‌های سازگار و مستندسازی دقیق علت تأیید یا رد هر مورد.
+6. **پوش برای ۲ معماری و سبز شدن بیلد CI:** پوش نهایی به `alisport1384/ARN4` برای هر دو معماری `arm64-v8a` و `armeabi-v7a` و صبر کردن تا اتمام کامل پایپ‌لاین GitHub Actions و سبز شدن بیلد بدون هیچ خطایی.
+
+### نقشه تصمیم‌گیری مرحله‌به‌مرحله (Step-by-Step Decision Plan)
+- **مرحله ۱ (تکمیل شد):** جستجوی کامل وب در ریپو، ریلیزها و Changelog پروژه `QW-AI-Code/Aether` و بررسی وجود فایل قبلی `Activity and Checkpoint` در پروژه.
+- **مرحله ۲ (تکمیل شد):** کالبدشکافی دقیق تفاوت‌های کد بین `ARN4`، نسخه پایه آپ‌استریم (`v1.6.0-build.25` / `249cc90`) و نسخه جدید آپ‌استریم (`v1.7.0-build.26` / `d957246`) در هر دو بخش Rust (`native/aether`) و Kotlin/Android (`studio.cluvex.aether` و `com.bigrocket`) و اسکریپت‌های بیلد (`scripts/`) + بازرسی باینری APKهای رسمی `v1.7.0-build.26`.
+- **مرحله ۳ (تکمیل شد):** جستجوی وب تکمیلی برای هر تغییر حساس (آپدیت‌های امنیتی RustSec در `Cargo.lock`، رفتار `ConnectivityManager.activeNetwork` هنگام فعال بودن `VpnService`، و قواعد اسکن و جایگزینی Clean IP کلودفلر در لینک‌های VLESS/VMess/Trojan) و آزمون رد با **مثال نقض (Counterexample)** برای تک‌تک تغییرات و ویژگی‌ها.
+- **مرحله ۴ (تکمیل شد):** اعمال تغییرات تأییدشده هسته (`native/aether`)، استیجر باینری (`stage-prebuilt-natives.sh`)، پچر امنیتی (`patch-engine-dependencies.py`)، لایه Embedded Aether و ویژگی‌های جدید سازگار، به همراه تست‌های واحد جامع JUnit.
+- **مرحله ۵ (تکمیل شد):** بررسی استاتیک کامل سینتکس، ایمپورت‌ها، سازگاری `minSdk = 24` و توازن لکسیکال تمام ۲۷ فایل Kotlin، اسکریپت‌های Bash/Python و XMLها پیش از پوش.
+- **مرحله ۶ (در حال اجرا):** پوش تغییرات روی `alisport1384/ARN4` برای هر ۲ معماری (`arm64-v8a` و `armeabi-v7a`)، مانیتورینگ لحظه‌به‌لحظه GitHub Actions تا سبز شدن کامل بیلد بدون خطا، و ثبت هرگونه خطای احتمالی با ریشه‌یابی کامل.
+
+---
+
+## ۲. گزارش فعالیت‌ها (Activity Log)
+
+### فعالیت ۱: بررسی اولیه فضای کاری و جستجوی وب روی ریلیزهای Aether
+- **بررسی فایل قبلی:** فضای کاری `/home/user` و کل درخت فایل‌های `alisport1384/ARN4` بررسی شد؛ هیچ فایل گزارشی با عنوان `Activity and Checkpoint` از قبل وجود نداشت، بنابراین این فایل ایجاد شد.
+- **یافته‌های قطعی جستجوی وب (`QW-AI-Code/Aether`):**
+  1. نسخه قبلی هسته در `ARN4` بر پایه ریلیز `v1.6.0-build.25` (کامیت `249cc90` مورخ ۳۰ اکتبر ۲۰۲۶) بوده، اما لایه اندروید `studio.cluvex.aether` در `ARN4` روی نسل `1.2.6` باقی مانده بود!
+  2. آخرین ریلیز رسمی آپ‌استریم، **`v1.7.0-build.26`** (کامیت `d957246` مورخ ۲۶ نوامبر ۲۰۲۶، نسخه اپ `1.7.0`، کد نسخه `20`، هسته موتور `2.4.0`) است.
+- **وضعیت:** **تأیید شد**.
+
+### فعالیت ۲: کالبدشکافی دقیق کد، معماری BigRocket و بازرسی باینری APKهای `v1.7.0-build.26`
+- **مقایسه دقیق درخت سورس Rust (`native/aether`):**
+  - با مقایسه خط‌به‌خط `ARN4/native/aether` با `v1.6.0-build.25` و `v1.7.0-build.26` اثبات شد که `ARN4` دقیقاً دارای موتور Rust هسته `2.4.0` از `1.6.0` است و تنها تفاوت کد سورس Rust در `v1.7.0-build.26` پچ حیاتی **`identity-not-utf8` در `native/aether/aether/src/config.rs`** است (قرنطینه فایل هویت خراب به `corrupt.toml` و بازتولید هویت سالم به جای خروج ۰.۴ ثانیه‌ای موتور).
+  - همچنین بررسی `native/aether/aether/build.rs` نشان داد که فایل `PATCHLEVEL` در ریشه `ARN4` وجود نداشت و باعث حک شدن `AETHER-BUILD-STAMP:unstamped` در `libaether.so` می‌شد؛ افزودن `PATCHLEVEL` (`1.7.0`) این نقص را برطرف می‌کند.
+  - بررسی `Cargo.lock` در هر دو ریپو نشان داد هر ۱۱ پکیج هدف `scripts/patch-engine-dependencies.py` در `ARN4` و آپ‌استریم کاملاً یکسان هستند.
+- **بازرسی مستقیم APKهای منتشرشده در ریلیز `v1.7.0-build.26`:**
+  - هر دو فایل `Aether-1.7.0-arm64-v8a.apk` و `Aether-1.7.0-armeabi-v7a.apk` دانلود و استخراج شدند: تمام کتابخانه‌های بومی (`libaether.so`, `libc++_shared.so`, `libpsiphon.so`, `libxray.so` و غیره) و `assets/server_entries.txt` (۱,۱۵۲,۳۲۹ بایت) در هر دو معماری موجودند و `libpsiphon.so` با کامپایلر رسمی `go1.26.3` ساخته شده است (بدون باگ پنیک ساختار TLS).
+- **کشف شکاف معماری критиک در `EmbeddedAetherRuntime.kt`:**
+  - بررسی سورس `native/aether/aether/src/lib.rs` (خط ۱۶۶ تا ۳۳۵) اثبات کرد که `libaether.so` سوکت `127.0.0.1:1819` را در ۰.۳ ثانیه اول اجرا (`Listeners::bind`) **پیش از** اسکن و هندشیک تانل باز می‌کند، اما تا زمان برقراری واقعی تانل، هیچ اتصال SOCKS5 را سرویس نمی‌دهد (`[+] socks5 server listening on 127.0.0.1:1819`).
+  - در نتیجه، در `ARN4` فعلی، `PortProbe.awaitOpen(1819)` در ثانیه ۰.۳ موفق می‌شد، مهلت ۶۰ تا ۳۰۰ ثانیه‌ای `STARTING` دور ریخته می‌شد و موتور در حال اسکن پس از تنها ۳۰ ثانیه توسط بودجه `VERIFYING` کشته می‌شد!
+- **وضعیت:** **تأیید شد**.
+
+### فعالیت ۳: جستجوی وب تکمیلی و آزمون رد با مثال نقض (Counterexample Validation)
+
+پیش از اعمال هر تغییر، جستجوی وب انجام شد و هر تصمیم در برابر **مثال نقض** آزموده شد:
+
+#### الف) تغییرات و ویژگی‌های تأییدشده (و اصلاح‌شده با مثال نقض)
+
+| شناسه | تغییر / ویژگی جدید Aether 1.7.0 | آزمون مثال نقض (Counterexample) | نتیجه و نحوه پیاده‌سازی امن در `ARN4` |
+|---|---|---|---|
+| **C1** | ارتقای `scripts/stage-prebuilt-natives.sh` به `v1.7.0-build.26` + افزودن `PATCHLEVEL` (`1.7.0`) | **مثال نقض:** اگر ریلیز `v1.7.0-build.26` فاقد `libpsiphon.so` یا `server_entries.txt` برای `armeabi-v7a` بود، بیلد CI در مرحله `Verify natives` شکست می‌خورد. -> با دانلود و بازرسی مستقیم هر دو APK رد شد (هر دو کامل و با Go 1.26.3 هستند). | **تأیید شد:** تگ پیش‌فرض به `v1.7.0-build.26` ارتقا می‌یابد و `PATCHLEVEL` اضافه می‌شود. |
+| **C2** | پچ Rust `identity-not-utf8` در `config.rs` + `IdentityVault` (بررسی UTF-8 و قرنطینه فایل خراب) + `KeyVault` | **مثال نقض ۱:** آیا نام کلید Keystore در `KeyVault` (`aether_file_vault_v1`) با کلیدهای فعلی `ARN4` (`aether_secret_v1` و `bigrocket_config_key_v1`) تداخل دارد؟ -> بررسی کد نشان داد هر سه کاملاً مجزا هستند.<br>**مثال نقض ۲:** اگر در تست واحد JVM یا رام سفارشی `AndroidKeyStore` در دسترس نباشد چه؟ -> `IdentityVault` در صورت عدم دسترسی به Keystore، فایل TOML معتبر UTF-8 را دست‌نخورده روی دیسک نگه می‌دارد و هرگز هویت سالم را پاک نمی‌کند. | **تأیید شد:** پچ `config.rs` + `KeyVault.kt` + `IdentityVault.kt` اضافه و در `EmbeddedAetherRuntime` پیش و پس از اجرای موتور فراخوانی می‌شود. |
+| **C3** | افزودن `scripts/patch-engine-dependencies.py` در `scripts/build-natives.sh` برای رفع ۱۱ هشدار امنیتی RustSec | **مثال نقض:** اگر `cargo update --precise` نسخه‌ای ناسازگار با MSRV یا `Cargo.toml` درخواست کند، بیلد Rust در CI می‌شکند. -> با جستجوی وب روی RustSec و بررسی `Cargo.lock` اثبات شد هر ۱۱ نسخه دقیقاً پچ‌های semver-compatible تست‌شده در CI رسمی `v1.7.0-build.26` هستند. | **تأیید شد:** اسکریپت `patch-engine-dependencies.py` پیش از `cargo ndk build` اجرا می‌شود و پس از نصب `.so` دایرکتوری حجیم `target` پاک‌سازی می‌شود تا دیسک CI پر نشود. |
+| **C4** | ارتقای `AetherProcess.kt` (افزودن `LD_LIBRARY_PATH`، رهگیری `isServing`، بافر حلقه‌ای `recentEngineLines` و قفل تک‌فراخوانی `releaseEngine`) | **مثال نقض کشف‌شده در کد (`RUST_LOG`):** در `PsiphonHop.env()` متغیر `RUST_LOG="warn,aether::psiphon=info"` تنظیم می‌شد! طبق `lib.rs:101` وقتی `RUST_LOG` ست شود، فیلتر پیش‌فرض از کار می‌افتد و ماژول `aether::socks` در سطح `warn` ساکت می‌شود؛ در نتیجه لاگ `[+] socks5 server listening on` هرگز چاپ نمی‌شد و `EngineReadiness` روی پولینگ کور ۲ ثانیه‌ای می‌افتاد! | **مثال نقض برطرف و تأیید شد:** در `PsiphonHop.env()` و `AetherProcess.kt` صراحتاً `aether::socks=info` (و حفظ لاگ‌های تشخیصی موتور برای `DpiBrain`) تضمین می‌شود تا `isServing` در ~۱۵۰ میلی‌ثانیه فعال شود. |
+| **C5** | جایگزینی `PortProbe.awaitOpen` با **`EngineReadiness.kt`** و جایگزینی تست شکننده Geo-IP با **`LiveDataProof.kt`** + واکشی غیرمسدودکننده IP خروج | **مثال نقض ۱:** در حالت `PsiphonHop`، پورت ورودی زنجیره `1821` است نه `1819`! اگر فقط `1819` تست شود، سایفون هنوز وصل نشده ترافیک ارسال می‌شود.<br>**مثال نقض ۲:** اگر بودجه کلی `UpstreamSupervisor.CHAIN_BUDGET_MS` همان ۱۸۰ ثانیه بماند، مرحله سایفون (`READY_SECS = 300s`) یا نردبان چندمرحله‌ای در دقیقه ۳ وسط کار کشته می‌شود! | **هر دو مثال نقض برطرف و تأیید شدند:**<br>۱) ابتدا `EngineReadiness.await` روی `:1819` آماده شدن تانل پایه Aether را ثابت می‌کند؛ اگر `PsiphonHop` فعال باشد، سپس `PsiphonHop.awaitReady` روی `:1821` منتظر پیام آمادگی سایفون می‌ماند و در پایان `LiveDataProof.prove` دقیقاً روی پورت خروجی فعال (`activePort`: یعنی `1821` با سایفون یا `1819` بدون سایفون) عبور واقعی داده HTTP را ثابت می‌کند!<br>۲) در هر پله نردبان، `phase.set(STARTING, deadline)` تمدید می‌شود و `CHAIN_BUDGET_MS` در `UpstreamSupervisor` به `360_000L` (۶ دقیقه) افزایش می‌یابد. |
+| **C6** | افزودن **`DpiBrain.kt`** + بازنویسی **`SmartAuto.kt`** (پراب واقعی QUIC و تشخیص سیم‌کارت ایران در گوشی‌های دو سیم‌کارته) + **`SmartPlusPlan.kt`** + **`SmartPlusMemory.kt`** + **`NetworkIdentity.kt`** + فالبک ۳ مرحله‌ای دستی (`directPlan`) و زنجیره‌ای (`customUpstreamPlan`) | **مثال نقض ۱ (مسابقه موازی ۲ موتور در BigRocket):** در Aether مستقل، `connectSmartPlus` دو پروسه `libaether.so` هم‌زمان اجرا می‌کند و بعد برنده را می‌کشد و پروسه سوم را بالا می‌آورد! در BigRocket اگر دو پروسه با `--psiphon` هم‌زمان اجرا شوند، هر دو روی `--psiphon-bind 127.0.0.1:1821` بایند می‌کنند و با `EADDRINUSE` کرش می‌کنند، به علاوه جدول سوکت `BondingSocksServer` را دو برابر اشباع می‌کنند و کشتن تانل برنده در اینترنت ناپایدار ایران باعث از دست رفتن گیت‌وی سالم می‌شود!<br>**مثال نقض ۲ (`NetworkIdentity` زیر VPN فعال):** جستجوی وب روی `ConnectivityManager.activeNetwork` نشان داد وقتی `BigRocketVpnService` فعال است، `activeNetwork` ممکن است اینترفیس `TRANSPORT_VPN` را برگرداند و همه شبکه‌های Wi-Fi/Cellular کلید یکسان بگیرند یا `onMobileData` به اشتباه `false` شود!<br>**مثال نقض ۳ (`Direct + Xray + Aether`):** وقتی `xrayChained == true` است، Aether از درون Xray (فقط TCP) عبور می‌کند؛ اجرای پله‌های UDP در این حالت بی‌معنی است. | **هر سه مثال نقض برطرف و تأیید شدند:**<br>۱) به جای اجرای ۲ پروسه هم‌زمان و کشتن برنده، **نردبان هوشمند تطبیقی تک‌پروسه‌ای (Adaptive Smart Ladder)** با همان منطق دقیق ۱.۷.۰ (`SmartPlusMemory` -> پله اول بر اساس نوع شبکه/سیم‌کارت -> تحلیل زنده `DpiBrain` و ترک زودهنگام ۷ ثانیه‌ای پله UDP مسدود -> بازچینی پویای پله‌ها با `DpiBrain.adaptLadder` -> حفظ بلافاصله اولین موتور اثبات‌شده بدون قطع مجدد تانل!) پیاده‌سازی می‌شود.<br>۲) در `NetworkIdentity` و `SmartAuto`، ابتدا شبکه فیزیکی دارای `NET_CAPABILITY_NOT_VPN` استخراج می‌شود تا وجود تانل VPN هرگز تشخیص Wi-Fi / داده موبایل را مختل نکند.<br>۳) وقتی `xrayChained == true` است، دقیقاً پلن دو مرحله‌ای `customUpstreamPlan` (`MASQUE + h2` ابتدا اسکن سریع `TURBO` و سپس `scanMode` کاربر) اجرا می‌شود. |
+| **C7** | گزینه‌های جدید هسته `2.4.0` در `Profile.kt`, `ProfileStore.kt`, `Tls24Options.kt` و `AdvancedPanel.kt` (`GoolMode`, `echConfig`, `fastEndpointOnly`, `tlsVerify`, `apiAddress`, `tlsCiphers`, `disableGrease`, `Tls24Options`) + کارت `SmartGateCard` | **مثال نقض:** اگر کاربر قبلی `ARN4` تنظیمات پیش‌فرض داشته باشد، آیا گزینه جدیدی آرگومان ناخواسته به `libaether.so` اضافه می‌کند؟ -> خیر! تمامی گزینه‌های جدید در حالت پیش‌فرض هیچ فلگ اضافی ارسال نمی‌کنند (`echConfig=""` همان `--ech auto` قبلی، `fastEndpointOnly=false` بدون محدودیت RTT، `Tls24Options` خالی بدون env اضافه) و تمام تست‌های `PsiphonHopTest` حفظ می‌شوند. | **تأیید شد:** تمامی گزینه‌های هسته `2.4.0` با اعتبارسنجی دقیق (`Tls24Options`) به مدل، ذخیره‌ساز و پنل تنظیمات پیشرفته اضافه می‌شوند. |
+| **C8** | اسکنر **IP تمیز کلودفلر (`CleanIpScanner.kt`)** یکپارچه با بخش کانفیگ Xray در `MainActivity` | **مثال نقض کشف‌شده در جستجوی وب (`v74all/cloudflare-clean-ip-hunter`):**<br>۱) کانفیگ‌های `REALITY` یا `Shadowsocks`/`WireGuard` پشت CDN کلودفلر نیستند؛ جایگزینی آدرس آن‌ها با IP کلودفلر کانفیگ را خراب می‌کند!<br>۲) اگر در لینک `vless://uuid@sub.domain.com:443?security=tls&type=ws` پارامترهای `sni` و `host` خالی بوده باشند و فقط `sub.domain.com` با IP تمیز جایگزین شود، Xray آدرس IP را به عنوان SNI می‌فرستد و کلودفلر اتصال را رد می‌کند! | **هر دو مثال نقض برطرف و تأیید شدند:** ابزار جدید `XrayCleanIpUpdater` نوشته می‌شود که:<br>۱) لینک‌های `reality` و غیر-CDN را تشخیص داده و از بازنویسی آن‌ها خودداری می‌کند (صرفاً امکان کپی IP تمیز را می‌دهد)؛<br>۲) در لینک‌های سازگار (`vless://`, `vmess://`, `trojan://`) هنگام جایگزینی دامنه با IP تمیز، دامنه اصلی را به صورت خودکار در `sni` و `host` تثبیت (Pin) می‌کند و پیش از ذخیره با `XrayConfigBuilder.build` صحت کامل کانفیگ را تست می‌کند! |
+| **C9** | تشخیص رد بی‌صدای مجوز VPN در اندروید (`MainActivity.kt` — فیکس Galaxy S24 / Always-on VPN در Aether 1.7.0) | **مثال نقض:** اگر خود کاربر پنجره مجوز VPN را پس از چند ثانیه لغو کند، نباید به اشتباه پیام «مسدودی توسط سیستم» ببیند. -> زمان پاسخ `VpnService.prepare` اندازه‌گیری می‌شود: فقط پاسخ‌های زیر ۳۵۰ میلی‌ثانیه به عنوان رد خودکار سیستم (Always-on VPN دیگر) تشخیص داده شده و دیالوگ راهنما با دکمه مستقیم `Settings.ACTION_VPN_SETTINGS` نمایش داده می‌شود. | **تأیید شد:** بدون کوچک‌ترین اثر روی مسیر عادی اتصال (`RESULT_OK`) اضافه می‌شود. |
+
+#### ب) ویژگی‌های ردشده از Aether مستقل (همراه با دلیل قطعی و مثال نقض)
+
+1. **جایگزینی `BigRocketVpnService` و صفحه اصلی BigRocket با `AetherVpnService`، `CustomConfigsPage`، `ChainBuilder` و چت هوش مصنوعی (`AiChatScreen`):**
+   - **دلیل رد (مثال نقض):** هسته اصلی BigRocket تجمیع دو رادیویی هم‌زمان (`Wi-Fi + Cellular` در `BondingSocksServer`)، شتاب‌دهنده `AddressTunnel`، تفکیک‌گر `VirtualSeparator` و موتور Xray اختصاصی BigRocket است. سرویس مستقل `AetherVpnService` تک‌مسیره است و جایگزینی آن کل معماری Bonding و ۵ زنجیره BigRocket را از بین می‌برد.
+2. **حالت‌های Tor-Only و Tor-Reverse (`--tor-only`, `--tor-reverse`, `libpt-lyrebird.so`):**
+   - **دلیل رد (مثال نقض):** بیلد `ARN4` در `scripts/build-natives.sh` موتور Rust را بدون فیچر اختیاری `tor` کامپایل می‌کند (که از افزودن ~۳۲ مگابایت حجم باینری، ۲۰ دقیقه زمان کامپایل CI و وابستگی آسیب‌پذیر `libsqlite3-sys` در `RUSTSEC-2026-0459` جلوگیری می‌کند). افزودن گزینه‌های Tor در UI به باینری فاقد فیچر `tor` باعث خروج آنی موتور با خطای آرگومان ناشناخته می‌شود.
+3. **فرمت باینری اختصاصی NPVS v5 و `libxray-pinned.so`:**
+   - **دلیل رد (مثال نقض):** BigRocket دارای پارسر و بیلدر مستقل Xray (`XrayConfigBuilder`, `XrayConfigStore`, `EmbeddedXrayRuntime`) و تک‌باینری `libxray.so` است و در `MainActivity.readXrayConfigFile` صراحتاً فایل‌های باینری NPVS را رد می‌کند. افزودن وابستگی به `libxray-pinned.so` مرحله `verify` بیلد را می‌شکند.
+
+### فعالیت ۴: پیاده‌سازی کامل تغییرات هسته، Runtime، ویژگی‌های جدید و تست‌ها (همراه با کشف دو نکته ظریف در حین اجرا)
+- **کشف مهم ۱ در `native/aether/aether/src/psiphon.rs` (خط ۱۰۳۱):**
+  - بررسی سورس Rust نشان داد که در حالت `--psiphon`، پورت `127.0.0.1:1821` نیز همانند `127.0.0.1:1819` در همان ثانیه ۰.۳ اول اجرا (`bind_listener`) پیش از برقراری تانل رزرو می‌شود و تنها پس از لاگ `[+] psiphon is ready` وارد حلقه `relay_to` و پاسخ‌گویی SOCKS5 می‌شود!
+  - **اقدام:** فیلد `isPsiphonServing` به `AetherProcess.kt` اضافه شد و در `EmbeddedAetherRuntime.kt`، هم پورت پایه `:1819` (همراه با اثبات `LiveDataProof` مرحله ۱ پیش از انتظار برای سایفون!) و هم پورت سایفون `:1821` با `EngineReadiness.await` بررسی می‌شوند.
+- **کشف مهم ۲ در `app/build.gradle.kts` (`minSdk = 24`):**
+  - در آپ‌استریم Aether مقدار `minSdk = 26` است، اما در `ARN4` مقدار `minSdk = 24` است! فراخوانی مستقیم `Process.destroyForcibly()`، `Process.waitFor(long, TimeUnit)` یا `java.util.Base64` در مرحله Android Lint (`lintVitalAnalyzeRelease`) خطای `NewApi` ایجاد می‌کند.
+  - **اقدام:** متدهای `destroyForciblyCompat` و `waitForCompat` با شرط `Build.VERSION.SDK_INT >= Build.VERSION_CODES.O` در `AetherProcess.kt` پیاده‌سازی شدند و متد `LooseBase64.encode` در `LinkSyntax.kt` اضافه شد تا `XrayCleanIpUpdater.kt` کاملاً مستقل از API 26 باشد.
+- **فایل‌های ایجاد و به‌روزرسانی‌شده:**
+  - هسته و بیلد: `PATCHLEVEL` (`1.7.0`)، `native/aether/aether/src/config.rs`، `scripts/patch-engine-dependencies.py`، `scripts/stage-prebuilt-natives.sh` (`v1.7.0-build.26` و ریلیز خود `ARN4`)، `scripts/build-natives.sh`، `app/build.gradle.kts` (`versionCode = 11`, `versionName = "1.7.0-aether"`)، `.github/workflows/build.yml`.
+  - لایه هسته Aether 1.7.0: `EngineReadiness.kt`، `LiveDataProof.kt`، `DpiBrain.kt`، `KeyVault.kt`، `IdentityVault.kt`، `NetworkIdentity.kt`، `SmartAuto.kt`، `SmartPlusMemory.kt`، `SmartPlusPlan.kt`، `CleanIpScanner.kt`، `Tls24Options.kt`، `AetherProcess.kt`، `Profile.kt`، `ProfileStore.kt`، `ConnectionState.kt`.
+  - لایه BigRocket و UI: `EmbeddedAetherRuntime.kt`، `PsiphonHop.kt`، `UpstreamSupervisor.kt`، `BigRocketVpnService.kt`، `LinkSyntax.kt`، `XrayCleanIpUpdater.kt`، `AdvancedPanel.kt`، `AetherEmbeddedPanel.kt`، `MainActivity.kt`، `activity_main.xml`.
+  - تست‌های واحد جدید و تکمیلی: `Aether17UpgradeTest.kt`، `XrayCleanIpUpdaterTest.kt`، `PsiphonHopTest.kt`.
+- **وضعیت:** **تأیید شد**.
+
+### فعالیت ۵: ممیزی استاتیک و سینتکس پیش از پوش
+- بررسی سینتکس اسکریپت‌ها با `bash -n` و `python3 -m py_compile` بدون خطا پاس شد.
+- تمام فایل‌های XML اندروید با پارسر `xml.etree.ElementTree` بررسی و تأیید شدند.
+- تمام ۲۷ فایل Kotlin ویرایش/اضافه‌شده با تحلیل‌گر لکسیکال (حذف کامنت‌ها، رشته‌های چندخطی و شناسه‌های Backtick) از نظر توازن کامل پرانتزها و آکولادها و عدم وجود ایمپورت تکراری یا API ناسازگار با `minSdk = 24` تأیید شدند.
+- **وضعیت:** **تأیید شد** — آماده کامیت، پوش و مانیتورینگ بیلد دو معماری در GitHub Actions.
+

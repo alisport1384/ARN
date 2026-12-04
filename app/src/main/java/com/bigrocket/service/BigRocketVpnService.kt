@@ -1441,8 +1441,8 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     private fun notificationTextFor(state: ConnectionState): Pair<String, String> = when (state) {
         is ConnectionState.Idle -> "BigRocket" to "غیرفعال"
         is ConnectionState.Launching -> "BigRocket" to "در حال راه‌اندازی..."
-        is ConnectionState.Connecting -> "BigRocket" to "در حال اتصال..."
-        is ConnectionState.Verifying -> "BigRocket" to "در حال بررسی اتصال..."
+        is ConnectionState.Connecting -> "BigRocket" to "در حال اتصال هوشمند..."
+        is ConnectionState.Verifying -> "BigRocket" to "دروازه هوشمند: اثبات عبور داده واقعی..."
         is ConnectionState.Connected -> "BigRocket متصل است" to "مسیر هوشمند Wi-Fi و دیتای همراه در حال اجراست"
         is ConnectionState.Reconnecting -> "BigRocket" to "تلاش مجدد برای اتصال (${state.attempt}/${state.maxAttempts})"
         is ConnectionState.Disconnecting -> "BigRocket" to "در حال قطع اتصال..."

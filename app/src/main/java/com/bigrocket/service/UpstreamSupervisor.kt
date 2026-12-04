@@ -76,8 +76,12 @@ internal object UpstreamPolicy {
     /** A first connect shorter than this is normal and shows nothing beyond the engine's own state. */
     const val QUIET_WORKING_MS = 12_000L
 
-    /** Safety net for a chain that keeps "progressing" without ever becoming ready. */
-    const val CHAIN_BUDGET_MS = 180_000L
+    /**
+     * Safety net for a chain that keeps "progressing" without ever becoming ready.
+     * Sized above PsiphonHop's 300s ready budget + Aether 1.7.0's adaptive Smart ladder
+     * so legitimate multi-rung or Psiphon handshakes are never killed mid-flight.
+     */
+    const val CHAIN_BUDGET_MS = 360_000L
 
     private val BACKOFF_MS = longArrayOf(2_000, 4_000, 8_000, 15_000, 30_000)
 

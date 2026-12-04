@@ -1,163 +1,240 @@
 package studio.cluvex.aether.core
 
-import android.util.Log
-import com.bigrocket.BuildConfig
-import studio.cluvex.aether.model.ConnectionProfile
+import android.os.Build
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import studio.cluvex.aether.model.ConnectionProfile
 
 /**
- * Runs the native `aether` engine (shipped as libaether.so) as a child
- * process. On Android an executable packaged in jniLibs is extracted to
- * nativeLibraryDir with the exec bit set, which is exactly what we run.
+ * Manages the `libaether.so` child process (Aether 1.7.0 / Core 2.4.0).
+ *
+ * Key guarantees:
+ *  - Sets `LD_LIBRARY_PATH` to `nativeLibDir` so `libc++_shared.so` (BoringSSL) always loads.
+ *  - Prepares/validates `aether*.toml` via [IdentityVault] before spawn and seals it at most
+ *    once on stop/exit via [released] so overlapping rungs never race on identity files.
+ *  - Tracks [isServing] (`[+] socks5 server listening on ...`) for [EngineReadiness], and
+ *    retains a bounded ring buffer [recentEngineLines] for [DpiBrain] and [lastProblem].
+ *  - Remains API-24 safe (`minSdk = 24`) via `waitForCompat` and `destroyForciblyCompat`.
  */
 class AetherProcess(
     private val nativeLibDir: String,
     private val workingDir: File,
 ) {
+    @Volatile
     private var process: Process? = null
 
-    /**
-     * The engine's own last few output lines, kept so a failed launch can say WHY
-     * instead of only that it failed.
-     *
-     * The engine reports every real reason on stdout ("[-] cloudflare refused this
-     * network...", "[-] psiphon: ...", "[!] no endpoint answered"), but the in-app
-     * diagnostics panel is a file the user has to go and read. Surfacing the tail in
-     * the failure message and in the error state is what turns "Aether does not
-     * connect" into an actionable sentence on the screen.
-     */
-    @Volatile private var recentOutput: List<String> = emptyList()
+    @Volatile
+    var lastExitCode: Int? = null
+        private set
+
+    @Volatile
+    var isServing: Boolean = false
+        private set
+
+    @Volatile
+    var isPsiphonServing: Boolean = false
+        private set
+
+    private val recentLinesLock = Any()
+    private val recentLines = ArrayDeque<String>(MAX_RECENT_LINES)
+    private val released = AtomicBoolean(false)
+
+    val isRunning: Boolean
+        get() = process?.let { proc ->
+            try {
+                proc.exitValue()
+                false
+            } catch (_: IllegalThreadStateException) {
+                true
+            }
+        } ?: false
+
+    fun isAlive(): Boolean = isRunning
 
     /** Up to [limit] of the most recent output lines, oldest first. */
-    fun tail(limit: Int = 6): List<String> = recentOutput.takeLast(limit)
+    fun tail(limit: Int = 6): List<String> = recentEngineLines(limit)
+
+    fun recentEngineLines(maxLines: Int = 120): List<String> = synchronized(recentLinesLock) {
+        if (recentLines.size <= maxLines) recentLines.toList()
+        else recentLines.takeLast(maxLines)
+    }
 
     /** The most recent line that looks like an engine-reported problem, if any. */
-    fun lastProblem(): String? = recentOutput.lastOrNull { line ->
+    fun lastProblem(): String? = recentEngineLines(32).lastOrNull { line ->
         val text = line.trim()
         text.startsWith("[-]") || text.startsWith("[!]") ||
             text.contains("failed", ignoreCase = true) ||
-            text.contains("error", ignoreCase = true)
+            text.contains("error", ignoreCase = true) ||
+            text.contains("panic", ignoreCase = true)
     }?.trim()
 
-    /**
-     * [extraEnv] carries launch-time environment that cannot live in the profile
-     * because it is a path on this device: the optional Psiphon hop's binary, its
-     * state directory and the server-entry list (see
-     * [com.bigrocket.service.PsiphonHop.env]). Applied last, so it always wins.
-     */
-    fun start(profile: ConnectionProfile, extraEnv: Map<String, String> = emptyMap()) {
-        val bin = File(nativeLibDir, "libaether.so")
-        if (!bin.exists()) {
-            throw IllegalStateException("Engine binary missing: ${bin.absolutePath}")
+    private fun recordLine(line: String) {
+        synchronized(recentLinesLock) {
+            if (recentLines.size >= MAX_RECENT_LINES) recentLines.removeFirst()
+            recentLines.addLast(line)
         }
-
-        val command = mutableListOf(bin.absolutePath).apply { addAll(profile.toArgs()) }
-        val builder = ProcessBuilder(command)
-            .directory(workingDir)
-            .redirectErrorStream(true)
-        builder.environment().apply {
-            putAll(profile.toEnv())
-            putAll(extraEnv)
-            put("HOME", workingDir.absolutePath)
-            put("TMPDIR", workingDir.absolutePath)
-        }
-
-        val proc = builder.start()
-        process = proc
-
-        DiagnosticsLog.i("engine", "Spawned ${bin.name} ${profile.toArgs().joinToString(" ")}")
-        // Drain stdout/stderr so a full pipe never blocks the engine, mirroring
-        // every line into both logcat and the in-app diagnostics panel.
-        Thread({
-            try {
-                proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach {
-                        // SECURITY FIX: the engine's stdout (endpoints, exit
-                        // IPs, config echo) must not be mirrored to Logcat in
-                        // release builds — Logcat is world-readable via adb and
-                        // ends up in bug reports. The in-app diagnostics panel
-                        // (app-private file) still receives every line below.
-                        if (BuildConfig.DEBUG) Log.i("aether-engine", it)
-                        DiagnosticsLog.d("engine", it)
-                        // Ring of the last few lines (see recentOutput) - cheap, and
-                        // the only copy of the engine's reasoning that survives the
-                        // process it came from.
-                        recentOutput = (recentOutput + it).takeLast(12)
-                        // Desktop-parity info row: pick out the endpoint the
-                        // engine selected (no-op for every other line).
-                        EngineMeta.ingest(it)
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                DiagnosticsLog.w("engine", "Engine output stream closed.")
-            }
-        }, "aether-log").apply { isDaemon = true }.start()
     }
 
-    fun isAlive(): Boolean = process?.isAlive == true
+    private fun releaseEngine() {
+        if (!released.compareAndSet(false, true)) return
+        IdentityVault.sealAll(workingDir)
+    }
 
-    /**
-     * Blocks until the engine exits or [timeoutMs] elapses; returns true if it
-     * exited.
-     *
-     * 1.2.2 CPU FIX: the VpnService supervisor used to poll `isAlive()` every
-     * two seconds for the whole life of the tunnel. That is thousands of
-     * pointless wake-ups per session on a connection that is perfectly
-     * healthy, and it keeps the CPU out of deep idle. `Process.waitFor` parks
-     * the supervisor coroutine on the OS instead: it costs nothing while the
-     * engine is running and returns the moment the engine actually dies, so
-     * crash detection is FASTER than the old poll while using less power.
-     *
-     * The bounded overload is used so the supervisor still re-checks its own
-     * cancellation state periodically.
-     */
+    fun start(profile: ConnectionProfile, extraEnv: Map<String, String> = emptyMap()) {
+        stop()
+
+        val binary = File(nativeLibDir, BINARY_NAME)
+        if (!binary.exists()) {
+            throw IllegalStateException("Engine binary missing: ${binary.absolutePath}")
+        }
+        binary.setExecutable(true)
+
+        val listen = "${TunnelConfig.SOCKS_HOST}:${TunnelConfig.SOCKS_PORT}"
+        val cmd = buildList {
+            add(binary.absolutePath)
+            add("--bind")
+            add(listen)
+            addAll(profile.toArgs())
+        }
+
+        val pb = ProcessBuilder(cmd)
+            .directory(workingDir)
+            .redirectErrorStream(true)
+        pb.environment().apply {
+            val existingLd = get("LD_LIBRARY_PATH")
+            put(
+                "LD_LIBRARY_PATH",
+                if (existingLd.isNullOrBlank()) nativeLibDir else "$nativeLibDir:$existingLd",
+            )
+            put("HOME", workingDir.absolutePath)
+            put("TMPDIR", workingDir.absolutePath)
+            put("RUST_BACKTRACE", "1")
+            putAll(profile.toEnv())
+            putAll(extraEnv)
+        }
+
+        DiagnosticsLog.i(TAG, "spawn: ${cmd.drop(1).joinToString(" ")}")
+        IdentityVault.prepare(workingDir)
+        lastExitCode = null
+        isServing = false
+        isPsiphonServing = false
+        released.set(false)
+        synchronized(recentLinesLock) { recentLines.clear() }
+        EngineMeta.reset()
+
+        val proc = try {
+            pb.start()
+        } catch (t: Throwable) {
+            releaseEngine()
+            throw t
+        }
+        process = proc
+
+        thread(name = "aether-log", isDaemon = true) {
+            runCatching {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { raw ->
+                        val line = raw.trimEnd()
+                        if (line.isNotEmpty() && !shouldSuppress(line)) {
+                            recordLine(line)
+                            if (!isServing && line.contains("socks5 server listening on", ignoreCase = true)) {
+                                isServing = true
+                            }
+                            if (!isPsiphonServing && line.contains("psiphon is ready", ignoreCase = true)) {
+                                isPsiphonServing = true
+                            }
+                            EngineMeta.ingest(line)
+                            DiagnosticsLog.log(TAG, classify(line), line)
+                        }
+                    }
+                }
+            }
+            val code = runCatching { proc.waitFor() }.getOrNull()
+            lastExitCode = code
+            releaseEngine()
+            DiagnosticsLog.w(TAG, "process exited (code=$code)")
+        }
+    }
+
     suspend fun awaitExit(timeoutMs: Long): Boolean =
         runCatching {
-            // DISCONNECT-LATENCY ROOT CAUSE (fixed): `Process.waitFor` is a
-            // BLOCKING java call. Coroutine cancellation cannot interrupt a
-            // blocking call, so when the user tapped disconnect the service
-            // sat inside this wait until the whole 60 s window expired — which
-            // is exactly the 30–50 s "Disconnecting…" freeze. `runInterruptible`
-            // maps cancellation onto a real thread interrupt, so `waitFor`
-            // throws immediately and the teardown continues within
-            // milliseconds — while still costing zero polling when idle.
-            kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO) {
-                process?.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) ?: true
+            runInterruptible(Dispatchers.IO) {
+                process?.waitForCompat(timeoutMs) ?: true
             }
         }.getOrDefault(false)
 
-    /**
-     * Stops the engine and does not return until the OS has really reaped it.
-     *
-     * 1.2.2 PROTOCOL-SWITCH FIX: this used to be a fire-and-forget
-     * `destroy()`. `destroy()` only *asks* the process to exit, so the old
-     * engine was often still alive — and still holding the local SOCKS5
-     * listener on 127.0.0.1:1819 — while the next connect was already
-     * spawning a new engine. The new engine then either failed to bind or the
-     * app's port probe saw the DYING engine's socket and declared "port is
-     * up" far too early, which is exactly why switching protocols felt like it
-     * hung for tens of seconds and then had to retry. We now wait for the
-     * process to actually exit and escalate to SIGKILL if it does not.
-     */
     fun stop() {
         val proc = process ?: return
         process = null
+        isServing = false
+        isPsiphonServing = false
         runCatching {
             proc.destroy()
-            // Give the engine a very short, fixed grace period, then SIGKILL.
-            // Deliberately short: the user is waiting for the button to turn
-            // grey, and the next connect independently waits for the local
-            // proxy port to be released, so nothing depends on a long wait
-            // here.
-            if (!proc.waitFor(GRACEFUL_EXIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                proc.destroyForcibly()
+            if (!proc.waitForCompat(STOP_GRACE_MS)) {
+                DiagnosticsLog.w(TAG, "engine ignored SIGTERM after ${STOP_GRACE_MS}ms; sending SIGKILL")
+                proc.destroyForciblyCompat()
+                proc.waitForCompat(STOP_KILL_WAIT_MS)
             }
         }
+        releaseEngine()
     }
 
-    private companion object {
-        /** How long a polite SIGTERM gets before we escalate to SIGKILL. */
-        const val GRACEFUL_EXIT_MS = 250L
+    private fun shouldSuppress(line: String): Boolean {
+        if (line.contains("netstack notice:")) {
+            return line.contains("updated server") ||
+                line.contains("Socket error on established connection")
+        }
+        return false
+    }
+
+    private fun classify(line: String): LogLevel = when {
+        line.contains("error", ignoreCase = true) ||
+            line.contains("fatal", ignoreCase = true) ||
+            line.contains("panic", ignoreCase = true) -> LogLevel.ERROR
+        line.contains("warn", ignoreCase = true) ||
+            line.contains("timeout", ignoreCase = true) ||
+            line.contains("retry", ignoreCase = true) -> LogLevel.WARN
+        else -> LogLevel.INFO
+    }
+
+    companion object {
+        private const val TAG = "engine"
+        const val BINARY_NAME = "libaether.so"
+        private const val MAX_RECENT_LINES = 160
+        private const val STOP_GRACE_MS = 300L
+        private const val STOP_KILL_WAIT_MS = 450L
+    }
+}
+
+private fun Process.destroyForciblyCompat() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        destroyForcibly()
+    } else {
+        destroy()
+    }
+}
+
+private fun Process.waitForCompat(timeoutMs: Long): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        return waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+    }
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    while (System.nanoTime() < deadline) {
+        try {
+            exitValue()
+            return true
+        } catch (_: IllegalThreadStateException) {
+            Thread.sleep(25)
+        }
+    }
+    return try {
+        exitValue()
+        true
+    } catch (_: IllegalThreadStateException) {
+        false
     }
 }

@@ -7,15 +7,20 @@ sealed interface ConnectionState {
     data object Connecting : ConnectionState
 
     /**
-     * Tunnel/proxy is up but the 4-step end-to-end self-test is still
-     * running. The UI must NOT present this as ready — Connected is only
-     * reported once all four checks pass.
+     * Always-on Smart Connection Gate (Aether 1.7.0 [studio.cluvex.aether.core.LiveDataProof]):
+     * the local SOCKS5 listener is serving, and real bidirectional HTTP bytes are being
+     * proven across the tunnel before trafficReady / Connected is announced.
      */
     data object Verifying : ConnectionState
     data class Connected(val socksAddr: String) : ConnectionState
     data class Reconnecting(val attempt: Int, val maxAttempts: Int) : ConnectionState
     data object Disconnecting : ConnectionState
     data class Error(val message: String) : ConnectionState
+
+    companion object {
+        /** Aether 1.7.0 alias for [Verifying] (Smart Connection Gate proving live data). */
+        val Proving: Verifying get() = Verifying
+    }
 }
 
 val ConnectionState.isConnected: Boolean

@@ -36,8 +36,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${WORK:-${REPO}/../work/up}"
 GOOD_GO_MARKER="go1.26"
 
-UPSTREAM_BASE="${UPSTREAM_BASE:-https://github.com/QW-AI-Code/Aether/releases/download/v1.6.0-build.25}"
-UPSTREAM_APK="Aether-1.6.0-%s.apk"
+UPSTREAM_BASE="${UPSTREAM_BASE:-https://github.com/QW-AI-Code/Aether/releases/download/v1.7.0-build.26}"
+UPSTREAM_APK="Aether-1.7.0-%s.apk"
 
 # BigRocket's own published per-ABI APK. It is the authoritative carrier of the four
 # engine libraries for EVERY ABI, including armeabi-v7a: upstream Aether's release only
@@ -51,7 +51,7 @@ UPSTREAM_APK="Aether-1.6.0-%s.apk"
 # Pointing at our own release means the repo can always reproduce its own build: every
 # release this workflow publishes contains these same four libraries, so the newest tag
 # always has what an older checkout needs. Override with BIGROCKET_BASE for a one-off.
-BIGROCKET_BASE="${BIGROCKET_BASE:-https://github.com/alisport1384/ARN3/releases/download/v1.6-address-tunnel-b8}"
+BIGROCKET_BASE="${BIGROCKET_BASE:-https://github.com/alisport1384/ARN4/releases/download/v1.6-address-tunnel-b10}"
 BIGROCKET_APK="BigRocket-%s.apk"
 
 # Libraries taken from the upstream (Aether) APK: pure runtime pieces, identical for

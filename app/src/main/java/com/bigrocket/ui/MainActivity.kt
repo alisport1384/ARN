@@ -1,6 +1,8 @@
 package com.bigrocket.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,6 +10,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Menu
 import android.view.MenuItem
@@ -20,6 +23,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
@@ -31,9 +35,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import studio.cluvex.aether.core.CleanIpScanner
 import studio.cluvex.aether.data.ProfileStore
 import studio.cluvex.aether.model.ConnectionProfile
 import com.bigrocket.config.ConfigInputParser
+import com.bigrocket.config.XrayCleanIpUpdater
 import com.bigrocket.egress.EgressIpChecker
 import com.bigrocket.egress.StaticProxyParseException
 import com.bigrocket.egress.StaticProxyParser
@@ -66,6 +72,7 @@ import com.bigrocket.separator.VirtualSeparatorProbe
 import com.bigrocket.separator.VirtualSeparatorRuntime
 import com.bigrocket.separator.VirtualSeparatorStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,6 +118,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etXrayConfig: android.widget.EditText
     private lateinit var btnSaveXrayConfig: Button
     private lateinit var btnImportXrayFile: Button
+    private lateinit var btnScanCleanIp: Button
+    private lateinit var tvCleanIpStatus: TextView
+    private var cleanIpScanJob: Job? = null
+    private var vpnConsentRequestedAtMs: Long = 0L
     private lateinit var toolbar: Toolbar
     // Static-IP proxy card (see egress/StaticProxyConfig.kt for the accepted input forms).
     private lateinit var etStaticProxy: android.widget.EditText
@@ -149,7 +160,13 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == RESULT_OK) {
             startVpnService()
         } else {
-            tvVpnStatus.text = "وضعیت اتصال: اجازه داده نشد"
+            val elapsedMs = SystemClock.elapsedRealtime() - vpnConsentRequestedAtMs
+            if (vpnConsentRequestedAtMs > 0L && elapsedMs in 0L..350L) {
+                tvVpnStatus.text = "وضعیت اتصال: مسدود توسط Always-on VPN دیگر"
+                showVpnConsentRefusedDialog()
+            } else {
+                tvVpnStatus.text = "وضعیت اتصال: اجازه داده نشد"
+            }
         }
     }
 
@@ -254,6 +271,8 @@ class MainActivity : AppCompatActivity() {
         etXrayConfig = findViewById(R.id.etXrayConfig)
         btnSaveXrayConfig = findViewById(R.id.btnSaveXrayConfig)
         btnImportXrayFile = findViewById(R.id.btnImportXrayFile)
+        btnScanCleanIp = findViewById(R.id.btnScanCleanIp)
+        tvCleanIpStatus = findViewById(R.id.tvCleanIpStatus)
         setupXrayConfigControls()
         etStaticProxy = findViewById(R.id.etStaticProxy)
         btnSaveStaticProxy = findViewById(R.id.btnSaveStaticProxy)
@@ -672,6 +691,121 @@ class MainActivity : AppCompatActivity() {
                 saveXrayConfig(raw)
             }
         }
+        btnScanCleanIp.setOnClickListener {
+            if (cleanIpScanJob?.isActive == true) {
+                cleanIpScanJob?.cancel()
+                cleanIpScanJob = null
+                btnScanCleanIp.text = "اسکن IP تمیز کلودفلر (Clean IP)"
+                tvCleanIpStatus.visibility = View.VISIBLE
+                tvCleanIpStatus.text = "اسکن لغو شد"
+                return@setOnClickListener
+            }
+            if (BigRocketVpnService.runningInstance != null) {
+                AlertDialog.Builder(this)
+                    .setTitle("توجه پیش از اسکن IP تمیز")
+                    .setMessage(
+                        "برای نتیجه‌ی دقیق روی اینترنت مستقیم اپراتور خود، پیشنهاد می‌شود ابتدا VPN را قطع کنید و سپس اسکن را بزنید.\n\nآیا مایلید همین حالا اسکن انجام شود؟",
+                    )
+                    .setPositiveButton("ادامه اسکن") { _, _ -> startCleanIpScan() }
+                    .setNegativeButton("انصراف", null)
+                    .show()
+            } else {
+                startCleanIpScan()
+            }
+        }
+    }
+
+    private fun startCleanIpScan() {
+        val raw = etXrayConfig.text?.toString()?.trim().orEmpty()
+        val hint = XrayCleanIpUpdater.inspect(raw)
+        val scanPort = if (hint.compatible) hint.port else 443
+        val scanTls = if (hint.compatible) hint.tls else true
+        val scanHost = if (hint.compatible) hint.sniOrHost else null
+
+        btnScanCleanIp.text = "توقف اسکن IP تمیز"
+        tvCleanIpStatus.visibility = View.VISIBLE
+        tvCleanIpStatus.text = "در حال آماده‌سازی اسکن کلودفلر..."
+
+        cleanIpScanJob = lifecycleScope.launch {
+            try {
+                val results = CleanIpScanner.scan(
+                    targetHost = scanHost,
+                    port = scanPort,
+                    tls = scanTls,
+                    onProgress = { p ->
+                        runOnUiThread {
+                            val bestTxt = p.best?.let { " | بهترین: ${it.ip} (${it.latencyMs}ms)" }.orEmpty()
+                            tvCleanIpStatus.text = "${p.phase} — یافت‌شده: ${p.found}$bestTxt"
+                        }
+                    },
+                )
+                if (results.isEmpty()) {
+                    tvCleanIpStatus.text = "هیچ IP تمیز فعالی در این لحظه پاسخ نداد؛ دوباره تلاش کنید."
+                    Toast.makeText(this@MainActivity, "IP تمیزی یافت نشد", Toast.LENGTH_LONG).show()
+                } else {
+                    val best = results.first()
+                    tvCleanIpStatus.text = buildString {
+                        append("بهترین IP تمیز: ").append(best.ip)
+                        append(" (").append(best.colo).append(" · ").append(best.latencyMs).append("ms")
+                        if (best.downloadKbps > 0) append(" · ").append(best.downloadKbps).append(" KB/s")
+                        append(")")
+                    }
+                    showCleanIpResultsDialog(results, raw, hint)
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Handled on cancel tap
+            } catch (e: Exception) {
+                tvCleanIpStatus.text = "خطا در اسکن: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                btnScanCleanIp.text = "اسکن IP تمیز کلودفلر (Clean IP)"
+                cleanIpScanJob = null
+            }
+        }
+    }
+
+    private fun showCleanIpResultsDialog(
+        results: List<CleanIpScanner.CleanEndpoint>,
+        rawConfig: String,
+        hint: XrayCleanIpUpdater.ScanHint,
+    ) {
+        val best = results.first()
+        val listText = results.mapIndexed { i, ep ->
+            val spd = if (ep.downloadKbps > 0) " · ${ep.downloadKbps} KB/s" else ""
+            "${i + 1}. ${ep.ip}  [${ep.colo} · ${ep.latencyMs}ms$spd]"
+        }.joinToString("\n")
+
+        val message = buildString {
+            append("بهترین IPهای تمیز کلودفلر روی اینترنت شما:\n\n")
+            append(listText)
+            if (!hint.compatible && rawConfig.isNotEmpty() && hint.reasonIfIncompatible != null) {
+                append("\n\nتوجه: ").append(hint.reasonIfIncompatible)
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("نتیجه اسکن IP تمیز کلودفلر")
+            .setMessage(message)
+            .setNeutralButton("کپی بهترین IP") { _, _ ->
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("Clean IP", best.ip))
+                Toast.makeText(this, "کپی شد: ${best.ip}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("بستن", null)
+
+        if (hint.compatible) {
+            builder.setPositiveButton("اعمال روی کانفیگ و ذخیره") { _, _ ->
+                when (val rw = XrayCleanIpUpdater.applyCleanIp(rawConfig, best.ip)) {
+                    is XrayCleanIpUpdater.RewriteResult.Updated -> {
+                        etXrayConfig.setText(rw.updatedConfig)
+                        saveXrayConfig(rw.updatedConfig)
+                    }
+                    is XrayCleanIpUpdater.RewriteResult.Unsupported -> {
+                        Toast.makeText(this, rw.reason, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        builder.show()
     }
 
     /** Reads a config file the user picked; text only, size-capped, strict UTF-8. */
@@ -1153,10 +1287,35 @@ class MainActivity : AppCompatActivity() {
     private fun proceedToVpnPermissionCheck() {
         val intent = VpnService.prepare(this)
         if (intent != null) {
+            vpnConsentRequestedAtMs = SystemClock.elapsedRealtime()
             vpnPermissionLauncher.launch(intent)
         } else {
+            vpnConsentRequestedAtMs = 0L
             startVpnService()
         }
+    }
+
+    /**
+     * Aether 1.7.0 recovery when Android refuses VPN consent in <350ms without showing
+     * any system prompt (typically caused by another app holding Always-on VPN or a
+     * Work Profile / Secure Folder policy on Samsung OneUI / Android 14+).
+     */
+    private fun showVpnConsentRefusedDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("اجازه VPN توسط اندروید مسدود شد")
+            .setMessage(
+                "سیستم اندروید درخواست اتصال VPN را بدون نمایش پنجره تأیید رد کرد.\n\n" +
+                    "معمولاً به این دلیل است که در تنظیمات گوشی، گزینه‌ی «Always-on VPN» (اتصال دائمی) برای یک وی‌پی‌ان دیگر فعال است. آن را خاموش کنید و دوباره دکمه اتصال را بزنید.",
+            )
+            .setPositiveButton("باز کردن تنظیمات VPN") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                }.onFailure {
+                    runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                }
+            }
+            .setNegativeButton("بستن", null)
+            .show()
     }
 
     private fun startVpnService() {

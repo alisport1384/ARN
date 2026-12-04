@@ -3,306 +3,317 @@ package studio.cluvex.aether.core
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import studio.cluvex.aether.model.ConnectionProfile
 import studio.cluvex.aether.model.EndpointMode
+import studio.cluvex.aether.model.GoolMode
 import studio.cluvex.aether.model.Noize
 import studio.cluvex.aether.model.Protocol
 import studio.cluvex.aether.model.ScanMode
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 /**
- * How hostile the current network's filtering (DPI) looks, derived from the
- * direct probes in [SmartAuto.fingerprint]:
+ * Rewritten Smart Auto / DPI Fingerprinter (Aether 1.7.0).
  *
- *  - OPEN          : UDP answers and TLS-with-SNI completes — a mostly clean path.
- *  - SNI_FILTERING : UDP is fine but a TLS handshake carrying an SNI stalls or
- *                    resets — classic SNI-based DPI. Obfuscation (noize) matters.
- *  - UDP_THROTTLED : TLS works but UDP gets no answers — the operator drops or
- *                    throttles UDP, which starves WireGuard/QUIC. TCP-shaped
- *                    transports (MASQUE over HTTP/2) are the way in.
- *  - HOSTILE       : both are broken — bring everything: TCP transport, heavy
- *                    obfuscation, fragmentation and ECH.
- */
-enum class DpiClass { OPEN, SNI_FILTERING, UDP_THROTTLED, HOSTILE }
-
-/** Everything Smart Auto learned about the current network before connecting. */
-data class NetworkFingerprint(
-    val dpiClass: DpiClass,
-    val udpOk: Boolean,
-    val tlsSniOk: Boolean,
-    val operatorName: String,
-    /** True when the active transport is cellular AND the MCC is 432 (Iran). */
-    val iranCellular: Boolean,
-    /** WARP range CIDR -> TCP connect latency in ms (-1 = unreachable). */
-    val edgeLatencyMs: Map<String, Long>,
-)
-
-/** One concrete, ready-to-launch strategy in the Smart Auto ladder. */
-data class AutoCandidate(
-    val profile: ConnectionProfile,
-    val timeoutMs: Long,
-    val label: String,
-)
-
-/**
- * ROOT-CAUSE FIX for "Auto never connects": the old AUTO simply passed NO
- * protocol flag to the engine and hoped its default worked — there was no
- * intelligence and no fallback, so on any filtered network it just hung while
- * every manually chosen protocol worked fine.
- *
- * Smart Auto instead works like an engineer would:
- *
- *  1. FINGERPRINT ([fingerprint]) — before the engine even launches, probe the
- *     real network DIRECTLY (the app is excluded from its own TUN, so these
- *     probes always see the raw operator path):
- *       - UDP health: real DNS queries over UDP/53 to 1.1.1.1 and 8.8.8.8.
- *       - SNI DPI: a full TLS handshake to 1.1.1.1:443 carrying the SNI
- *         "www.cloudflare.com" (with hostname verification, no data sent).
- *       - WARP edge reachability: TCP connect latency to one representative
- *         host in each built-in Cloudflare WARP range.
- *       - Operator: name + MCC (432 = Iran) + transport (cellular/Wi-Fi),
- *         read WITHOUT any extra permissions.
- *  2. CLASSIFY the DPI behaviour into a [DpiClass].
- *  3. PLAN ([buildPlan]) — build an ordered ladder of concrete strategies
- *     (protocol + noize + fragment/ECH + the ranges that actually answered),
- *     most-likely-to-succeed first, plus a full-range last resort.
- *  4. The VpnService then walks the ladder: each candidate gets a real connect
- *     attempt gated by the 4-step self-test; the first one that passes wins.
- *
- * Every probe result and every decision is written to the in-app log, so the
- * user can see exactly WHY Smart Auto picked what it picked.
+ * Key 1.7.0 fixes:
+ *  - Real QUIC Version-Negotiation probe (`0x1a2a3a4a` 1200 B Long Header on UDP/443).
+ *  - Dual-SIM active data subscription detection (`iranSim` for `MCC 432` + hashed operator).
+ *  - Never forces `--ech auto` (which crashes when ECH DNS fetch is blocked in Iran).
+ *  - Never restricts MASQUE/Gool scans to WireGuard UDP probe survivors (`wgRange` applies
+ *    ONLY to pure WireGuard rungs).
+ *  - Moves Core 2.4.0 Gool (`--gool`, WireGuard inside MASQUE) into the MASQUE family so it
+ *    uses `aether-masque.toml` and works over HTTP/2 as well as QUIC.
  */
 object SmartAuto {
-    private const val TAG = "auto"
-    private const val PROBE_TIMEOUT_MS = 3_000
-    private const val TLS_PROBE_TIMEOUT_MS = 4_000
 
-    /** Built-in Cloudflare WARP ranges + one representative probe host each. */
-    private val EDGES = listOf(
-        "162.159.192.0/24" to "162.159.192.1",
-        "162.159.195.0/24" to "162.159.195.1",
-        "188.114.96.0/24" to "188.114.96.1",
-        "188.114.97.0/24" to "188.114.97.1",
-        "8.6.112.0/24" to "8.6.112.1",
+    private const val TAG = "smart-auto"
+    private const val PROBE_TIMEOUT_MS = 1_500
+    private const val TOTAL_BUDGET_MS = 3_500L
+
+    private data class ProbeRange(
+        val cidr: String,
+        val sampleIp: String,
+        val tcpPort: Int = 443,
+        val udpPort: Int = 2408,
     )
 
-    // ---- Stage 1+2: probe the network and classify its DPI ----------------
+    private val PROBE_RANGES = listOf(
+        ProbeRange("162.159.192.0/24", "162.159.192.1"),
+        ProbeRange("162.159.193.0/24", "162.159.193.1"),
+        ProbeRange("162.159.195.0/24", "162.159.195.1"),
+        ProbeRange("162.159.198.0/24", "162.159.198.1", udpPort = 443),
+        ProbeRange("162.159.199.0/24", "162.159.199.1", udpPort = 443),
+        ProbeRange("188.114.96.0/24", "188.114.96.1"),
+        ProbeRange("188.114.97.0/24", "188.114.97.1"),
+        ProbeRange("188.114.98.0/24", "188.114.98.1"),
+        ProbeRange("188.114.99.0/24", "188.114.99.1"),
+    )
 
-    suspend fun fingerprint(context: Context): NetworkFingerprint = withContext(Dispatchers.IO) {
-        val (operatorName, iranCellular) = readOperator(context)
-        DiagnosticsLog.i(
-            TAG,
-            "Fingerprinting the network — operator=\"$operatorName\"" +
-                if (iranCellular) " (Iranian cellular)" else "",
+    data class RangeResult(
+        val cidr: String,
+        val tcpRttMs: Long?,
+        val tlsClean: Boolean,
+        val udpAlive: Boolean,
+        val quicAlive: Boolean,
+    ) {
+        val reachable: Boolean get() = tcpRttMs != null || udpAlive || quicAlive
+    }
+
+    data class Fingerprint(
+        val ispTag: String,
+        val operatorKey: String,
+        val iranSim: Boolean,
+        val onMobileData: Boolean,
+        val ranges: List<RangeResult>,
+        val sniFiltered: Boolean,
+        val quicReachable: Boolean,
+    ) {
+        val anyTcp: Boolean get() = ranges.any { it.tcpRttMs != null }
+        val anyTls: Boolean get() = ranges.any { it.tlsClean }
+        val anyUdp: Boolean get() = ranges.any { it.udpAlive }
+        val censored: Boolean get() = iranSim || sniFiltered || (!quicReachable && anyTcp) || !anyTls
+        val bestWgCidrs: List<String>
+            get() = ranges
+                .filter { it.udpAlive }
+                .sortedBy { it.tcpRttMs ?: 999L }
+                .map { it.cidr }
+    }
+
+    data class Attempt(
+        val name: String,
+        val profile: ConnectionProfile,
+    )
+
+    suspend fun fingerprint(context: Context): Fingerprint = withContext(Dispatchers.IO) {
+        val meta = detectSimAndNetwork(context)
+        val probed = withTimeoutOrNull(TOTAL_BUDGET_MS) {
+            coroutineScope {
+                val rangeJobs = PROBE_RANGES.map { r ->
+                    async { probeRange(r) }
+                }
+                val sniJob = async { probeSniFilter() }
+                Pair(rangeJobs.awaitAll(), sniJob.await())
+            }
+        }
+        val results = probed?.first ?: emptyList()
+        val sniFiltered = probed?.second ?: meta.iranSim
+        val quicOk = results.any { it.quicAlive }
+
+        val fp = Fingerprint(
+            ispTag = meta.ispTag,
+            operatorKey = meta.operatorKey,
+            iranSim = meta.iranSim,
+            onMobileData = meta.onMobileData,
+            ranges = results,
+            sniFiltered = sniFiltered,
+            quicReachable = quicOk,
         )
-        val started = System.currentTimeMillis()
-        val fp = coroutineScope {
-            // All probes run in PARALLEL — the whole stage costs one timeout at worst.
-            val udpCf = async { udpDnsProbe("1.1.1.1") }
-            val udpGoog = async { udpDnsProbe("8.8.8.8") }
-            val tls = async { tlsSniProbe() }
-            val edgeJobs = EDGES.map { (cidr, probeIp) ->
-                async { cidr to tcpLatencyMs(probeIp, 443) }
-            }
-            val udpOk = udpCf.await() || udpGoog.await()
-            val tlsOk = tls.await()
-            val edges = edgeJobs.awaitAll().toMap()
-            val cls = when {
-                udpOk && tlsOk -> DpiClass.OPEN
-                udpOk -> DpiClass.SNI_FILTERING
-                tlsOk -> DpiClass.UDP_THROTTLED
-                else -> DpiClass.HOSTILE
-            }
-            NetworkFingerprint(cls, udpOk, tlsOk, operatorName, iranCellular, edges)
-        }
-        val edgeSummary = fp.edgeLatencyMs.entries.joinToString(", ") { (range, ms) ->
-            "$range=${if (ms < 0) "unreachable" else "${ms}ms"}"
-        }
         DiagnosticsLog.i(
             TAG,
-            "DPI fingerprint ready in ${System.currentTimeMillis() - started} ms: " +
-                "udp=${fp.udpOk} tlsSni=${fp.tlsSniOk} → ${fp.dpiClass} | edges: $edgeSummary",
+            "DPI fingerprint: isp=${fp.ispTag} iranSim=${fp.iranSim} mobile=${fp.onMobileData} " +
+                "tcp=${fp.anyTcp} tls=${fp.anyTls} quic=${fp.quicReachable} wgUdp=${fp.anyUdp} sniBlock=${fp.sniFiltered}",
         )
         fp
     }
 
-    // ---- Stage 3: turn the fingerprint into an ordered strategy ladder ----
+    /** Builds the ordered 1.7.0 Smart strategy ladder. */
+    fun buildPlan(
+        base: ConnectionProfile,
+        fp: Fingerprint,
+        remembered: SmartPlusMemory.Entry? = null,
+    ): List<Attempt> = SmartPlusPlan.ladder(base, fp, remembered)
 
-    fun buildPlan(user: ConnectionProfile, fp: NetworkFingerprint): List<AutoCandidate> {
-        // Prefer the ranges that actually answered, fastest first. Narrowing
-        // the scan to live ranges is what makes each attempt FAST; the last
-        // resort below still covers the full built-in ranges.
-        val reachable = fp.edgeLatencyMs.filterValues { it >= 0 }.entries.sortedBy { it.value }
-        val bestRanges = reachable.take(2).joinToString(", ") { it.key }
-        // NEVER override an endpoint the user pinned manually in Settings.
-        val keepUserEndpoint = user.endpointMode != EndpointMode.AUTO
+    suspend fun resolve(context: Context, base: ConnectionProfile): ConnectionProfile {
+        val fp = fingerprint(context)
+        return buildPlan(base, fp).first().profile
+    }
 
-        fun cand(
-            proto: Protocol,
-            noize: Noize,
-            h2: Boolean = false,
-            frag: Boolean = false,
-            ech: Boolean = false,
-        ): AutoCandidate {
-            // Respect a stronger user-chosen obfuscation; bias bare profiles to
-            // LIGHT noize on Iranian cellular where fingerprinting is routine.
-            var mergedNoize = if (user.noize.ordinal >= noize.ordinal) user.noize else noize
-            if (mergedNoize == Noize.OFF && fp.iranCellular) mergedNoize = Noize.LIGHT
-            var p = user.copy(
-                protocol = proto,
-                noize = mergedNoize,
-                masqueHttp2 = user.masqueHttp2 || (h2 && proto == Protocol.MASQUE),
-                fragment = user.fragment || frag,
-                ech = user.ech || ech,
-                // TURBO per attempt: the ladder's speed comes from trying the
-                // NEXT strategy quickly, not from one long exhaustive scan.
-                scanMode = ScanMode.TURBO,
-            )
-            if (!keepUserEndpoint && bestRanges.isNotEmpty()) {
-                p = p.copy(endpointMode = EndpointMode.MANUAL_RANGE, manualRange = bestRanges)
-            }
-            val label = buildString {
-                append(proto.name)
-                append(" · noize=").append(p.noize.name.lowercase())
-                if (p.masqueHttp2) append(" · h2")
-                if (p.fragment) append(" · fragment")
-                if (p.ech) append(" · ech")
-                if (!keepUserEndpoint && bestRanges.isNotEmpty()) append(" · ranges[").append(bestRanges).append("]")
-                append(" · scan=turbo")
-            }
-            return AutoCandidate(p, p.connectTimeoutMs(), label)
-        }
+    // ------------------------------------------------------------------ probes
 
-        val ladder = when (fp.dpiClass) {
-            DpiClass.OPEN -> listOf(
-                cand(Protocol.WIREGUARD, Noize.OFF),
-                cand(Protocol.MASQUE, Noize.OFF),
-                cand(Protocol.GOOL, Noize.LIGHT),
-            )
-            DpiClass.SNI_FILTERING -> listOf(
-                cand(Protocol.WIREGUARD, Noize.BALANCED),
-                cand(Protocol.GOOL, Noize.BALANCED),
-                cand(Protocol.MASQUE, Noize.FIREWALL, frag = true, ech = true),
-            )
-            DpiClass.UDP_THROTTLED -> listOf(
-                cand(Protocol.MASQUE, Noize.LIGHT, h2 = true, frag = true, ech = true),
-                cand(Protocol.GOOL, Noize.AGGRESSIVE),
-                cand(Protocol.WIREGUARD, Noize.GFW),
-            )
-            DpiClass.HOSTILE -> listOf(
-                cand(Protocol.MASQUE, Noize.GFW, h2 = true, frag = true, ech = true),
-                cand(Protocol.GOOL, Noize.AGGRESSIVE),
-                cand(Protocol.WIREGUARD, Noize.AGGRESSIVE),
-            )
-        }
-
-        // Last resort: the top strategy again, but scanning the engine's FULL
-        // built-in ranges with the user's own scan mode — covers the rare case
-        // where the probe-narrowed ranges themselves were the problem.
-        val first = ladder.first()
-        var fbProfile = first.profile.copy(scanMode = user.scanMode)
-        if (!keepUserEndpoint) {
-            fbProfile = fbProfile.copy(endpointMode = EndpointMode.AUTO, manualRange = user.manualRange)
-        }
-        val fallback = AutoCandidate(
-            fbProfile,
-            fbProfile.connectTimeoutMs(),
-            "${fbProfile.protocol.name} · noize=${fbProfile.noize.name.lowercase()} · full built-in ranges " +
-                "· scan=${user.scanMode.name.lowercase()} (last resort)",
+    private fun probeRange(r: ProbeRange): RangeResult {
+        val tcp = measureTcp(r.sampleIp, r.tcpPort)
+        val tls = if (tcp != null) probeTls(r.sampleIp, r.tcpPort, "cloudflare.com") else false
+        val quic = probeQuicVersionNegotiation(r.sampleIp, 443)
+        val udp = if (r.udpPort == 443) quic else probeWireGuardUdp(r.sampleIp, r.udpPort)
+        return RangeResult(
+            cidr = r.cidr,
+            tcpRttMs = tcp,
+            tlsClean = tls,
+            udpAlive = udp,
+            quicAlive = quic,
         )
-
-        val plan = (ladder + fallback).distinctBy { it.profile }
-        DiagnosticsLog.i(TAG, "Strategy ladder for ${fp.dpiClass} (${plan.size} steps):")
-        plan.forEachIndexed { i, c -> DiagnosticsLog.i(TAG, "  ${i + 1}. ${c.label}") }
-        return plan
     }
 
-    // ---- Probes ------------------------------------------------------------
-
-    /**
-     * Sends a REAL DNS query (A record for example.com) over UDP/53 and waits
-     * for any well-formed answer. An answer proves UDP round-trips survive on
-     * this network; silence from BOTH resolvers means UDP is dropped/throttled.
-     */
-    private fun udpDnsProbe(server: String, timeoutMs: Int = PROBE_TIMEOUT_MS): Boolean = runCatching {
-        DatagramSocket().use { sock ->
-            sock.soTimeout = timeoutMs
-            val query = byteArrayOf(
-                0x1A, 0x2B, // transaction id
-                0x01, 0x00, // standard query, recursion desired
-                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(),
-                'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
-                3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-                0,
-                0x00, 0x01, // type A
-                0x00, 0x01, // class IN
-            )
-            sock.send(DatagramPacket(query, query.size, InetAddress.getByName(server), 53))
-            val buf = ByteArray(512)
-            sock.receive(DatagramPacket(buf, buf.size))
-            val ok = buf[0] == 0x1A.toByte() && buf[1] == 0x2B.toByte()
-            DiagnosticsLog.d(TAG, "udp53 probe $server → ${if (ok) "answered" else "bad reply"}")
-            ok
+    private fun measureTcp(ip: String, port: Int): Long? = runCatching {
+        val t0 = System.nanoTime()
+        Socket().use { s ->
+            s.soTimeout = PROBE_TIMEOUT_MS
+            s.connect(InetSocketAddress(ip, port), PROBE_TIMEOUT_MS)
         }
-    }.getOrElse {
-        DiagnosticsLog.d(TAG, "udp53 probe $server → no answer (${it.message})")
-        false
-    }
+        ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+    }.getOrNull()
 
-    /** TCP connect latency to [ip]:[port] in ms, or -1 when unreachable. */
-    private fun tcpLatencyMs(ip: String, port: Int, timeoutMs: Int = PROBE_TIMEOUT_MS): Long = runCatching {
-        val start = System.nanoTime()
-        Socket().use { it.connect(InetSocketAddress(ip, port), timeoutMs) }
-        (System.nanoTime() - start) / 1_000_000
-    }.getOrDefault(-1L)
-
-    /**
-     * Completes a full TLS handshake to 1.1.1.1:443 with the SNI
-     * "www.cloudflare.com" (no payload is sent). SNI-based DPI middleboxes
-     * kill exactly this step, so a failure here — while plain TCP connects
-     * fine — is a strong SNI-filtering signal. Hostname verification is
-     * enforced, same as the geolocation probes.
-     */
-    private fun tlsSniProbe(timeoutMs: Int = TLS_PROBE_TIMEOUT_MS): Boolean = runCatching {
+    private fun probeTls(ip: String, port: Int, sni: String): Boolean = runCatching {
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, null, null)
         Socket().use { raw ->
-            raw.connect(InetSocketAddress("1.1.1.1", 443), timeoutMs)
-            raw.soTimeout = timeoutMs
-            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val ssl = factory.createSocket(raw, "www.cloudflare.com", 443, true) as SSLSocket
-            ssl.soTimeout = timeoutMs
-            ssl.startHandshake()
-            val ok = HttpsURLConnection.getDefaultHostnameVerifier().verify("www.cloudflare.com", ssl.session)
-            runCatching { ssl.close() }
-            DiagnosticsLog.d(TAG, "tls-sni probe → ${if (ok) "handshake ok" else "hostname mismatch"}")
-            ok
+            raw.soTimeout = PROBE_TIMEOUT_MS
+            raw.connect(InetSocketAddress(ip, port), PROBE_TIMEOUT_MS)
+            (ctx.socketFactory.createSocket(raw, sni, port, true) as SSLSocket).use { ssl ->
+                ssl.soTimeout = PROBE_TIMEOUT_MS
+                ssl.sslParameters = ssl.sslParameters.apply {
+                    serverNames = listOf(SNIHostName(sni))
+                }
+                ssl.startHandshake()
+                true
+            }
         }
-    }.getOrElse {
-        DiagnosticsLog.d(TAG, "tls-sni probe → failed (${it.message})")
-        false
+    }.getOrDefault(false)
+
+    private fun probeSniFilter(): Boolean {
+        val clean = probeTls("162.159.198.1", 443, "www.cloudflare.com")
+        if (!clean) return true
+        val warpApi = probeTls("162.159.192.1", 443, "engage.cloudflareclient.com")
+        return !warpApi
     }
 
-    /** Operator name + "is Iranian cellular" — no runtime permissions needed. */
-    private fun readOperator(context: Context): Pair<String, Boolean> = runCatching {
-        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-        val name = tm?.networkOperatorName?.takeIf { it.isNotBlank() } ?: "unknown"
-        val mcc = tm?.networkOperator?.take(3)
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        val cellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-        name to (cellular && mcc == "432")
-    }.getOrDefault("unknown" to false)
+    /**
+     * Real RFC 9000 QUIC Version-Negotiation probe (`0x1a2a3a4a`, 1200 bytes) on UDP/443.
+     * Any RFC-compliant QUIC server (including Cloudflare MASQUE edges) replies immediately
+     * with a Version Negotiation packet (`version == 0x00000000`) when UDP/443 is open.
+     */
+    internal fun probeQuicVersionNegotiation(ip: String, port: Int): Boolean = runCatching {
+        DatagramSocket().use { sock ->
+            sock.soTimeout = 900
+            val pkt = ByteArray(1200)
+            val rnd = SecureRandom()
+            rnd.nextBytes(pkt)
+            // Long header (bit 7 = 1) + Fixed bit (bit 6 = 1)
+            pkt[0] = 0xC0.toByte()
+            // Greased version 0x1a2a3a4a triggers stateless Version Negotiation
+            pkt[1] = 0x1A
+            pkt[2] = 0x2A
+            pkt[3] = 0x3A
+            pkt[4] = 0x4A
+            pkt[5] = 0x08 // DCID len = 8
+            pkt[14] = 0x08 // SCID len = 8
+            sock.send(DatagramPacket(pkt, pkt.size, InetSocketAddress(ip, port)))
+            val resp = ByteArray(1500)
+            val dp = DatagramPacket(resp, resp.size)
+            sock.receive(dp)
+            dp.length >= 7 && (resp[0].toInt() and 0x80) != 0
+        }
+    }.getOrDefault(false)
+
+    private fun probeWireGuardUdp(ip: String, port: Int): Boolean = runCatching {
+        DatagramSocket().use { sock ->
+            sock.soTimeout = 800
+            val buf = ByteArray(148)
+            SecureRandom().nextBytes(buf)
+            // WireGuard Handshake Initiation type = 1, reserved = 0,0,0 -> edge either drops
+            // invalid MAC1 silently or returns ICMP/cookie; reachability is combined with QUIC.
+            buf[0] = 1
+            buf[1] = 0
+            buf[2] = 0
+            buf[3] = 0
+            sock.send(DatagramPacket(buf, buf.size, InetSocketAddress(ip, port)))
+            val resp = ByteArray(256)
+            val dp = DatagramPacket(resp, resp.size)
+            sock.receive(dp)
+            dp.length >= 16
+        }
+    }.getOrDefault(false)
+
+    private data class SimMeta(
+        val ispTag: String,
+        val operatorKey: String,
+        val iranSim: Boolean,
+        val onMobileData: Boolean,
+    )
+
+    private fun detectSimAndNetwork(context: Context): SimMeta = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val net = cm?.let { NetworkIdentity.physicalNetwork(it) }
+        val caps = if (cm != null && net != null) cm.getNetworkCapabilities(net) else null
+        val mobile = caps != null &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+
+        val tm = context.getSystemService(TelephonyManager::class.java)
+        val dataTm = runCatching {
+            val id = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                SubscriptionManager.getActiveDataSubscriptionId()
+            } else {
+                SubscriptionManager.getDefaultDataSubscriptionId()
+            }
+            if (id != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                tm?.createForSubscriptionId(id)
+            } else {
+                null
+            }
+        }.getOrNull() ?: tm
+
+        val simOp = dataTm?.simOperator?.trim().orEmpty()
+        val netOp = dataTm?.networkOperator?.trim().orEmpty()
+        val opCode = simOp.ifEmpty { netOp }
+        val iranSim = opCode.startsWith("432")
+        val ispTag = when {
+            !mobile && caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
+                if (iranSim) "wifi-ir" else "wifi"
+            opCode == "43211" -> "IR-MCI"
+            opCode == "43235" -> "Irancell"
+            opCode == "43220" -> "Rightel"
+            opCode == "43232" -> "Taliya"
+            opCode == "43212" -> "HiWEB"
+            iranSim -> "IR-Cell"
+            mobile -> "cellular"
+            else -> "unknown"
+        }
+        val opKey = if (opCode.isNotBlank()) NetworkIdentity.hash("op|$opCode") else NetworkIdentity.UNKNOWN
+        SimMeta(
+            ispTag = ispTag,
+            operatorKey = opKey,
+            iranSim = iranSim,
+            onMobileData = mobile,
+        )
+    }.getOrElse {
+        SimMeta("unknown", NetworkIdentity.UNKNOWN, iranSim = false, onMobileData = false)
+    }
+
+    /** Helper used by [SmartPlusPlan] to apply WireGuard-only range narrowing safely. */
+    internal fun applyWgRangeIfHelpful(
+        profile: ConnectionProfile,
+        fp: Fingerprint,
+    ): ConnectionProfile {
+        if (profile.endpointMode != EndpointMode.AUTO) return profile
+        if (profile.protocol != Protocol.WIREGUARD &&
+            !(profile.protocol == Protocol.GOOL && profile.goolMode == GoolMode.CLASSIC)
+        ) {
+            return profile
+        }
+        val wgCidrs = fp.bestWgCidrs
+        if (wgCidrs.isEmpty()) return profile
+        return profile.copy(
+            endpointMode = EndpointMode.MANUAL_RANGE,
+            manualRange = wgCidrs.take(4).joinToString(","),
+        )
+    }
+
+    internal fun antiDpiFloor(base: ConnectionProfile, censored: Boolean): Noize =
+        if (!censored) base.noize else DpiBrain.floorNoize(base.noize, Noize.FIREWALL)
 }

@@ -23,6 +23,11 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+
       # JDK 21: AGP 9.2 requires it. With JDK 17 the Gradle step dies before compiling
       # anything ("Android Gradle plugin requires Java 21").
       - name: Set up JDK 21
@@ -93,6 +98,7 @@ jobs:
         env:
           ANDROID_API: 26
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.3.11579264
+          APP_PATCHLEVEL: "1.7.0"
         run: scripts/build-natives.sh all
 
       - name: Set up Go (Xray core)
@@ -230,64 +236,35 @@ jobs:
           # Everything between the delimiter below is literal, quotes and all; the delimiter is
           # UNQUOTED on purpose so ${VERSION} and ${CODE} still expand.
           NOTES="$(cat <<NOTES_EOF
-          BigRocket ${VERSION} (versionCode ${CODE}) - address tunnel.
+          BigRocket ${VERSION} (versionCode ${CODE}) - Aether 1.7.0 Core 2.4.0 + Dual-Radio Address Tunnel.
 
-          FIXED: Xray WOULD NOT CONNECT THROUGH PSIPHON (broken since the stage was
-          added in b9). The config written for the standalone Psiphon client omitted
-          PropagationChannelId and SponsorId, which psiphon-tunnel-core requires -
-          the client exited before opening its listener, so Direct + Xray never left
-          through Psiphon. The config now mirrors the Aether engine's working
-          launcher field for field (identity, remote server list + signature key,
-          TCP-only chained protocols), the config file keeps owner-only permissions
-          instead of being unreadable to the client itself, the client gets a CA
-          store (SSL_CERT_DIR), and the stage is only called ready once it reports
-          a real tunnel - not merely an open socket. Full detail, in Persian:
-          docs/PsiphonXrayFix-fa.md.
+          UPGRADED EMBEDDED AETHER TO v1.7.0-build.26 (Core 2.4.0):
+            1. EngineReadiness + LiveDataProof Smart Gate: waits for real SOCKS5 service
+               readiness instead of early TCP port bind, and proves bidirectional HTTP data
+               across 3 raced targets without blocking on UDP DNS.
+            2. DpiBrain + Adaptive Smart Mode + SmartPlusMemory: real-time log inspection
+               (UDP block, TLS reset, filtered gateways, API block, damaged identity),
+               early 7s abandon on hopeless UDP rungs, QUIC Version-Negotiation probe,
+               Dual-SIM Iranian SIM (MCC 432) HTTP/2 preference, no forced auto-ECH crash,
+               and per-network / per-operator tactic memory (underlying physical network aware).
+            3. Identity Corruption Immunity: Rust config.rs identity-not-utf8 quarantine patch
+               plus Android IdentityVault UTF-8 validation and Keystore sealing.
+            4. Core 2.4.0 Options & Clean-IP Scanner: Modern/Classic Gool modes, custom Base64
+               ECH config, TLS 1.3 fingerprint/SNI/API customization (Tls24Options), refused
+               VPN-consent recovery dialog, and Cloudflare Clean-IP Scanner integrated with
+               Xray CDN configs (preserving SNI/Host automatically).
+            5. RustSec 1.7.0 Dependency Floors & Go 1.26.3 Psiphon prebuilts for both ABIs.
 
-          PSIPHON IN THE Direct + Xray MODE (from b9):
-          Xray's core has no --psiphon switch, so the hop is a standalone libpsiphon.so
-          listening on 127.0.0.1:1821 as the ENTRY of the chain and dialling Xray on :1839
-          through UpstreamProxyURL:
-
-            TUN/hev -> psiphon 127.0.0.1:1821 -> socks5 -> Xray :1839 -> outbound
-                    (dialerProxy=bonding-chain) -> network
-
-          Off by default, region automatic by default, optional country from ExitRegions.
-          UDP and DNS stay on Xray; a Psiphon local proxy is TCP only. Each chain is owned
-          by exactly one mechanism - XrayPsiphonHop for Direct + Xray, the engine's own
-          PsiphonHop for every chain containing Aether - so no chain can get two hops.
-
-          THREE TUNNEL BUGS FIXED, all of them 'the flow dies and never recovers':
-            1. The replay cache was shallower than the receive window (128 chunks kept vs
-               189 needed), so a hole early in a fast burst could never be filled. Both
-               ends now derive the depth from the window.
-            2. A NACK was only sent when a DATA frame arrived. If a frame was lost and the
-               sender then filled the window, it stopped sending - so no repair was ever
-               asked for. A watchdog now re-checks open streams every 100 ms.
-            3. The NACK budget was counted per stream, not per hole, so after six holes
-               anywhere in a tunnel's life repairs stopped entirely. It resets per hole.
-
-          ONE TLS STREAM OVER TWO RADIOS (measured, SeparatorTlsOverAddressTunnelTest):
-            1 radio  =  8.05 Mbps (2084 ms)
-            2 radios = 16.61 Mbps (1010 ms)   ->  2.06x, radios used 2/2
-          A real TLS 1.3 connection is fragmented by the address tunnel, carried over Wi-Fi
-          and cellular at once, reassembled and verified byte-for-byte - no CA, no
-          interception. Each radio is capped at 1 MB/s in the test so the radios, not
-          loopback, are the bottleneck. The two-radio TLS suite failed 3 of 8 runs before
-          the tunnel fixes and passes 10 of 10 after them; bandwidth is unchanged.
+          DUAL-RADIO BONDING + PSIPHON + XRAY CHAINS INTACT:
+            All 5 chains (Direct, Direct+Aether, Direct+Xray, Direct+Aether+Xray,
+            Direct+Xray+Aether), AddressTunnel (2.06x single-TLS over Wi-Fi + cellular),
+            VirtualSeparator, PsiphonHop, and XrayPsiphonHop remain preserved.
 
           Two architectures in one release:
             BigRocket-arm64-v8a.apk    - 64-bit ARM (most phones from 2017 on)
             BigRocket-armeabi-v7a.apk  - 32-bit ARM (older / low-end phones)
 
-          Install the one that matches the phone. If unsure, the armeabi-v7a build also
-          runs on 64-bit devices.
-
-          Full notes: docs/PsiphonOverXray-fa.md, docs/TwoRadiosOneTlsStream.md and
-          docs/RELEASE-1.6-address-tunnel.md in the source tree.
-          Test suite: 26 suites / 226 tests. A live connection to the Psiphon network is
-          not covered by the tests - it needs a handset. Look for the log line
-          'psiphon stage live on 127.0.0.1:1821 -> 1839' on first run.
+          Full engineering report: docs/Activity_and_Checkpoint.md
           NOTES_EOF
           )"
           if [ "${TEST_KEY:-0}" = "1" ]; then

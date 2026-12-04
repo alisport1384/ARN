@@ -169,8 +169,8 @@ private fun AetherStateText(state: ConnectionState) {
 private fun aetherStatusTitle(state: ConnectionState): String = when (state) {
     ConnectionState.Idle -> "آماده"
     ConnectionState.Launching -> "در حال راه‌اندازی موتور"
-    ConnectionState.Connecting -> "در حال اتصال / بررسی پورت"
-    ConnectionState.Verifying -> "در حال بررسی اتصال"
+    ConnectionState.Connecting -> "در حال اتصال / عبور از DPI"
+    ConnectionState.Verifying -> "دروازه هوشمند: اثبات داده واقعی"
     is ConnectionState.Connected -> "متصل"
     is ConnectionState.Reconnecting -> "در حال اتصال مجدد"
     ConnectionState.Disconnecting -> "در حال قطع اتصال"

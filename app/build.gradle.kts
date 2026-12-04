@@ -25,9 +25,9 @@ android {
         targetSdk = 37
         // Bumped so a new build always upgrades an older install cleanly (an identical
         // versionCode makes some installers refuse with "App not installed").
-        versionCode = 10
-        versionName = "1.6-address-tunnel"
-        buildConfigField("String", "CORE_VERSION", "\"embedded-aether\"")
+        versionCode = 11
+        versionName = "1.7.0-aether"
+        buildConfigField("String", "CORE_VERSION", "\"2.4.0 (Aether 1.7.0)\"")
         multiDexEnabled = true
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

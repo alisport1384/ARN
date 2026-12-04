@@ -274,6 +274,11 @@ build_aether() {
 
   export CARGO_TARGET_DIR="${AETHER_SRC}/target"
 
+  if [ -f "${SCRIPT_DIR}/patch-engine-dependencies.py" ]; then
+    echo "==> [aether] verifying RustSec dependency floors (Aether 1.7.0)"
+    python3 "${SCRIPT_DIR}/patch-engine-dependencies.py" "${crate}"
+  fi
+
   local bin_name
   bin_name="$(grep -m1 -E '^name[[:space:]]*=' "${crate}/Cargo.toml" \
     | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/' || true)"
@@ -312,6 +317,9 @@ build_aether() {
 
   build_aether_abi "arm64-v8a"   "aarch64-linux-android"
   build_aether_abi "armeabi-v7a" "armv7-linux-androideabi"
+
+  # Free multi-GB Rust build intermediates once both ABIs are installed.
+  rm -rf "${CARGO_TARGET_DIR}" || true
 }
 
 case "${TARGET}" in

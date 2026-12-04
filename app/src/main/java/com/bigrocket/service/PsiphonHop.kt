@@ -142,9 +142,11 @@ object PsiphonHop {
         put("AETHER_PSIPHON_BIND", "$BIND_HOST:$BIND_PORT")
         serverEntries(app)?.let { put("AETHER_PSIPHON_SERVER_ENTRIES", it.absolutePath) }
         put("AETHER_PSIPHON_READY_SECS", READY_SECS.toString())
-        // The user's own level still decides everything else; only this one module is
-        // raised, and only while the stage is armed.
-        put("RUST_LOG", "${baseLogLevel.trim().ifEmpty { "warn" }},aether::psiphon=info")
+        // Keep both aether::psiphon and aether::socks at info regardless of baseLogLevel
+        // so EngineReadiness sees both "[+] socks5 server listening on" and
+        // "[+] psiphon is ready" immediately instead of falling back to blind polling.
+        val lvl = baseLogLevel.trim().ifEmpty { "warn" }
+        put("RUST_LOG", "info,aether=$lvl,aether::psiphon=info,aether::socks=info")
     }
 
     /** Identity of one launch, used for its own datastore directory. */
