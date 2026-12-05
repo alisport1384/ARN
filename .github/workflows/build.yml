@@ -139,11 +139,28 @@ jobs:
       - name: Unit tests
         run: ./gradlew testDebugUnitTest -PbrAbis="$ABIS" --no-daemon --stacktrace
 
-      - name: Build release APKs (one per ABI)
-        run: ./gradlew assembleRelease -PbrAbis="$ABIS" --no-daemon --stacktrace
+      - name: Prepare signing key and per-ABI asset stage
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist "$RUNNER_TEMP/aether-assets-stage"
+          cp -r app/src/main/assets/aether/* "$RUNNER_TEMP/aether-assets-stage/"
 
-      - name: Sign release APKs
-        id: sign
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "signing: using the repository's release key"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing.jks"
+          else
+            echo "signing: KEYSTORE_BASE64 is not set - generating one shared signing key for both ABIs"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/signing.jks" \
+              -storepass "bigrocket" -keypass "bigrocket" -alias "bigrocket" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=BigRocket Test, OU=Test, O=BigRocket, L=Test, ST=Test, C=IR" >/dev/null
+            echo "TEST_KEY=1" >> "$GITHUB_ENV"
+          fi
+          chmod 600 "$RUNNER_TEMP/signing.jks"
+
+      - name: Build BigRocket-arm64-v8a.apk
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -151,71 +168,139 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          ABI="arm64-v8a"
           BT="$(ls -d "$ANDROID_SDK_ROOT"/build-tools/37.0.0)"
-          OUT=dist
-          mkdir -p "$OUT"
+
+          rm -rf app/src/main/assets/aether app/build/outputs/apk/release
+          mkdir -p "app/src/main/assets/aether/$ABI"
+          cp "$RUNNER_TEMP/aether-assets-stage/$ABI/libaether.so" "app/src/main/assets/aether/$ABI/libaether.so"
+
+          ./gradlew assembleRelease -PbrAbis="$ABI" --no-daemon --stacktrace
+
+          apk=""
+          for candidate in \
+              "app/build/outputs/apk/release/app-$ABI-release-unsigned.apk" \
+              "app/build/outputs/apk/release/app-$ABI-release.apk" \
+              "app/build/outputs/apk/release/app-release-$ABI.apk"; do
+              if [ -s "$candidate" ]; then apk="$candidate"; break; fi
+          done
+          [ -n "$apk" ] || { echo "::error::no APK produced for $ABI"; ls -l app/build/outputs/apk/release/; exit 1; }
 
           if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            echo "signing: using the repository's release key"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            KS="$RUNNER_TEMP/release.jks"
             STORE_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD is not set}"
             KEY_PASS="${KEY_PASSWORD:-$STORE_PASS}"
+            ALIAS="${KEY_ALIAS:-bigrocket}"
           else
-            # No secret configured: still produce *installable* APKs with a throwaway
-            # key, and say so in the release notes. An unsigned release APK cannot be
-            # installed at all, which is worse than an honest test key.
-            echo "signing: KEYSTORE_BASE64 is not set - generating a throwaway key"
-            KS="$RUNNER_TEMP/test.jks"
             STORE_PASS="bigrocket"
             KEY_PASS="bigrocket"
-            KEY_ALIAS="bigrocket"
-            keytool -genkeypair -keystore "$KS" -storepass "$STORE_PASS" \
-              -keypass "$KEY_PASS" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
-              -validity 10000 -dname "CN=BigRocket Test, OU=Test, O=BigRocket, L=Test, ST=Test, C=IR" >/dev/null
-            echo "TEST_KEY=1" >> "$GITHUB_ENV"
+            ALIAS="bigrocket"
           fi
 
-          for abi in $(echo "$ABIS" | tr ',' ' '); do
-            # AGP names split APKs after the ABI; fall back to the single universal
-            # artifact if this build did not split.
-            # AGP names a split APK app-<abi>-release[-unsigned].apk depending on whether
-            # signing is configured in the build; take whichever exists instead of
-            # guessing, so this step cannot fail on a naming change.
-            apk=""
-            for candidate in \
-                "app/build/outputs/apk/release/app-$abi-release-unsigned.apk" \
-                "app/build/outputs/apk/release/app-$abi-release.apk" \
-                "app/build/outputs/apk/release/app-release-$abi.apk"; do
-                if [ -s "$candidate" ]; then apk="$candidate"; break; fi
-            done
-            [ -n "$apk" ] || { echo "::error::no APK produced for $abi"; ls -l app/build/outputs/apk/release/; exit 1; }
-            echo "signing $apk -> $OUT/BigRocket-$abi.apk"
-            aligned="$OUT/BigRocket-$(date +%Y%m%d)-$abi-aligned.apk"
-            final="$OUT/BigRocket-$abi.apk"
-            "$BT/zipalign" -f -p 4 "$apk" "$aligned"
-            "$BT/apksigner" sign --ks "$KS" --ks-pass "pass:$STORE_PASS" \
-              --key-pass "pass:$KEY_PASS" --ks-key-alias "${KEY_ALIAS:-bigrocket}" \
-              --out "$final" "$aligned"
-            "$BT/apksigner" verify "$final"
-            rm -f "$aligned"
-            echo "signed $final ($(stat -c%s "$final") bytes)"
+          aligned="dist/BigRocket-$ABI-aligned.apk"
+          final="dist/BigRocket-$ABI.apk"
+          "$BT/zipalign" -f -p 4 "$apk" "$aligned"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/signing.jks" --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
+            --out "$final" "$aligned"
+          "$BT/apksigner" verify "$final"
+          rm -f "$aligned" "dist/BigRocket-$ABI.apk.idsig"
+
+          unzip -Z1 "$final" > "$RUNNER_TEMP/listing-$ABI.txt"
+          if grep '^lib/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^lib/$ABI/"; then
+            echo "::error::$final contains native libraries from another ABI"
+            exit 1
+          fi
+          if grep '^assets/aether/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^assets/aether/$ABI/"; then
+            echo "::error::$final contains engine assets from another ABI"
+            exit 1
+          fi
+          echo "built & verified $final ($(stat -c%s "$final") bytes, $ABI only)"
+
+      - name: Build BigRocket-armeabi-v7a.apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ABI="armeabi-v7a"
+          BT="$(ls -d "$ANDROID_SDK_ROOT"/build-tools/37.0.0)"
+
+          rm -rf app/src/main/assets/aether app/build/outputs/apk/release
+          mkdir -p "app/src/main/assets/aether/$ABI"
+          cp "$RUNNER_TEMP/aether-assets-stage/$ABI/libaether.so" "app/src/main/assets/aether/$ABI/libaether.so"
+
+          ./gradlew assembleRelease -PbrAbis="$ABI" --no-daemon --stacktrace
+
+          apk=""
+          for candidate in \
+              "app/build/outputs/apk/release/app-$ABI-release-unsigned.apk" \
+              "app/build/outputs/apk/release/app-$ABI-release.apk" \
+              "app/build/outputs/apk/release/app-release-$ABI.apk"; do
+              if [ -s "$candidate" ]; then apk="$candidate"; break; fi
           done
-          ls -l "$OUT"
+          [ -n "$apk" ] || { echo "::error::no APK produced for $ABI"; ls -l app/build/outputs/apk/release/; exit 1; }
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            STORE_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD is not set}"
+            KEY_PASS="${KEY_PASSWORD:-$STORE_PASS}"
+            ALIAS="${KEY_ALIAS:-bigrocket}"
+          else
+            STORE_PASS="bigrocket"
+            KEY_PASS="bigrocket"
+            ALIAS="bigrocket"
+          fi
+
+          aligned="dist/BigRocket-$ABI-aligned.apk"
+          final="dist/BigRocket-$ABI.apk"
+          "$BT/zipalign" -f -p 4 "$apk" "$aligned"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/signing.jks" --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
+            --out "$final" "$aligned"
+          "$BT/apksigner" verify "$final"
+          rm -f "$aligned" "dist/BigRocket-$ABI.apk.idsig"
+
+          unzip -Z1 "$final" > "$RUNNER_TEMP/listing-$ABI.txt"
+          if grep '^lib/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^lib/$ABI/"; then
+            echo "::error::$final contains native libraries from another ABI"
+            exit 1
+          fi
+          if grep '^assets/aether/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^assets/aether/$ABI/"; then
+            echo "::error::$final contains engine assets from another ABI"
+            exit 1
+          fi
+          echo "built & verified $final ($(stat -c%s "$final") bytes, $ABI only)"
 
       - name: Collect checksums
         run: |
           cd dist
-          sha256sum *.apk | tee SHA256SUMS.txt
+          sha256sum BigRocket-arm64-v8a.apk BigRocket-armeabi-v7a.apk | tee SHA256SUMS.txt
+          {
+            echo "## Built APKs (Separate per Architecture)"
+            echo ""
+            echo "| File | Architecture | Size (bytes) | SHA-256 |"
+            echo "| --- | --- | ---: | --- |"
+            for abi in arm64-v8a armeabi-v7a; do
+              f="BigRocket-${abi}.apk"
+              sz="$(stat -c%s "$f")"
+              h="$(sha256sum "$f" | cut -d' ' -f1)"
+              echo "| \`$f\` | \`$abi\` | $sz | \`$h\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload release APKs
-        uses: actions/upload-artifact@v4
+      - name: Upload BigRocket-arm64-v8a.apk
+        uses: actions/upload-artifact@v7
         with:
-          name: BigRocket-release-apks
-          path: |
-            dist/BigRocket-arm64-v8a.apk
-            dist/BigRocket-armeabi-v7a.apk
-            dist/SHA256SUMS.txt
+          path: dist/BigRocket-arm64-v8a.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload BigRocket-armeabi-v7a.apk
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/BigRocket-armeabi-v7a.apk
+          archive: false
           if-no-files-found: error
 
       # A downloadable APK that only lives in a workflow artifact needs a GitHub login

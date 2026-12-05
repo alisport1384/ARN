@@ -16,7 +16,7 @@
 - **مرحله ۳ (تکمیل شد):** جستجوی وب تکمیلی برای هر تغییر حساس (آپدیت‌های امنیتی RustSec در `Cargo.lock`، رفتار `ConnectivityManager.activeNetwork` هنگام فعال بودن `VpnService`، و قواعد اسکن و جایگزینی Clean IP کلودفلر در لینک‌های VLESS/VMess/Trojan) و آزمون رد با **مثال نقض (Counterexample)** برای تک‌تک تغییرات و ویژگی‌ها.
 - **مرحله ۴ (تکمیل شد):** اعمال تغییرات تأییدشده هسته (`native/aether`)، استیجر باینری (`stage-prebuilt-natives.sh`)، پچر امنیتی (`patch-engine-dependencies.py`)، لایه Embedded Aether و ویژگی‌های جدید سازگار، به همراه تست‌های واحد جامع JUnit.
 - **مرحله ۵ (تکمیل شد):** بررسی استاتیک کامل سینتکس، ایمپورت‌ها، سازگاری `minSdk = 24` و توازن لکسیکال تمام ۲۷ فایل Kotlin، اسکریپت‌های Bash/Python و XMLها پیش از پوش.
-- **مرحله ۶ (در حال اجرا):** پوش تغییرات روی `alisport1384/ARN4` برای هر ۲ معماری (`arm64-v8a` و `armeabi-v7a`)، مانیتورینگ لحظه‌به‌لحظه GitHub Actions تا سبز شدن کامل بیلد بدون خطا، و ثبت هرگونه خطای احتمالی با ریشه‌یابی کامل.
+- **مرحله ۶ (تکمیل شد):** پوش تغییرات روی `alisport1384/ARN4` برای هر ۲ معماری (`arm64-v8a` و `armeabi-v7a`)، مانیتورینگ لحظه‌به‌لحظه GitHub Actions تا سبز شدن کامل بیلد بدون خطا (`Run #47428741886`) و انتشار ریلیز امضاشده `v1.7.0-aether-b11`.
 
 ---
 
@@ -98,6 +98,35 @@
      - **علت اصلی (Root Cause):** فایل غیرفعال `studio/cluvex/aether/vpn/AetherVpnService.kt` (که در مانیفست ثبت نشده اما در درخت سورس `src/main/java` توسط Kotlin کامپایل می‌شود) به کلاس قدیمی `AutoCandidate` و خروجی قدیمی `SmartAuto.buildPlan` وابسته بود که در بازنویسی ۱.۷.۰ با `SmartAuto.Attempt` جایگزین شده بود.
      - **رفع قطعی:** بازگرداندن کلاس سازگاری `AutoCandidate` در `SmartAuto.kt` و نگاشت خروجی `SmartAuto.buildPlan` به `AutoCandidate` در `AetherVpnService.kt`.
 - **نکته کلیدی درباره همه ۱۴۷ فایل دیگر:** کامپایلر Kotlin کل ۱۴۹ فایل اصلی پروژه را در یک گذر بررسی کرد و در هیچ‌یک از فایل‌های جدید یا تغییریافته دیگر (`EmbeddedAetherRuntime`, `AdvancedPanel`, `MainActivity`, `CleanIpScanner`, `XrayCleanIpUpdater`, `DpiBrain`, `EngineReadiness`, `LiveDataProof`, `IdentityVault` و غیره) کوچک‌ترین خطایی وجود نداشت.
-- **وضعیت:** **ریشه‌یابی و رفع شد** — در حال پوش کامیت اصلاحی و مانیتورینگ بیلد نهایی.
+- **وضعیت:** **ریشه‌یابی و رفع شد** — کامیت اصلاحی `de1fdd627f` پوش شد.
+
+### فعالیت ۷: سبز شدن کامل بیلد دو معماری در GitHub Actions (`Run #47428741886`) و انتشار ریلیز نهایی
+- **لینک اجرای موفق CI:** `https://github.com/alisport1384/ARN4/actions/runs/47428741886` (کامیت `de1fdd627f8c94cb046fb8ed5c256cf009dab0b9` — زمان اجرا: ۹۹۶ ثانیه — نتیجه: **`success` بدون هیچ خطایی**).
+- **مراحل پاس‌شده با موفقیت ۱۰۰٪:**
+  1. آماده‌سازی کتابخانه‌های بومی (`Stage prebuilt natives` از `v1.7.0-build.26` برای هر دو معماری).
+  2. پچ امنیتی وابستگی‌های Rust (`patch-engine-dependencies.py`) و کامپایل بومی `libaether.so` (هسته `2.4.0` با `PATCHLEVEL=1.7.0` و فیکس `identity-not-utf8`) برای هر دو معماری `arm64-v8a` و `armeabi-v7a`.
+  3. کامپایل بومی هسته `libxray.so` برای هر دو معماری `arm64-v8a` و `armeabi-v7a`.
+  4. راستی‌آزمایی تمام فایل‌های بومی (`Verify natives for every shipped ABI` و `verifyAetherEngineAssets` شامل تأیید کامپایلر `go1.26.3` در `libpsiphon.so`).
+  5. اجرای کامل تمامی تست‌های واحد (`./gradlew testDebugUnitTest` شامل `Aether17UpgradeTest`، `XrayCleanIpUpdaterTest`، `PsiphonHopTest`، `UpstreamSupervisorTest` و سایر تست‌های پروژه).
+  6. ساخت، Lint و امضای APKهای Release جداگانه برای هر دو معماری (`arm64-v8a` و `armeabi-v7a`) و انتشار ریلیز رسمی GitHub.
+- **خروجی‌های منتشرشده در ریلیز رسمی [`v1.7.0-aether-b11`](https://github.com/alisport1384/ARN4/releases/tag/v1.7.0-aether-b11):**
+  - **`BigRocket-arm64-v8a.apk`** (۴۷.۸۳ مگابایت) — `SHA-256: 81ef68613d5adaeae2ba0af22aaa774fba63cb54beec987623aa6bc414b6c9e6`
+  - **`BigRocket-armeabi-v7a.apk`** (۴۷.۹۴ مگابایت) — `SHA-256: 2464078b5321c24fa01e350454cd6eb8649ff9e54721bb822a73dcb24969591f`
+- **آزمون مثال نقض برای عدم پوش کامیت مستندات با `[skip ci]`:**
+  - طبق مستندات رسمی GitHub Actions، افزودن `[skip ci]` اجرای پایپ‌لاین را رد می‌کند اما باعث می‌شود آخرین کامیت (`HEAD`) در صفحه اصلی ریپو فاقد تیک سبز CI باشد. بنابراین نگه‌داشتن `de1fdd6` به عنوان `HEAD` تضمین می‌کند که هم صفحه اصلی ریپو دارای تیک سبز قطعی باشد و هم تگ ریلیز `v1.7.0-aether-b11` دقیقاً روی `HEAD` قرار بگیرد.
+- **وضعیت نهایی:** **تکمیل کامل و تأییدشده (۱۰۰٪ سبز)**.
+
+### فعالیت ۸: اصلاح پایپ‌لاین GitHub Actions جهت بیلد و انتشار دو فایل کاملاً جداگانه در بخش Actions
+- **بازخورد و دستور صریح کاربر:** «دو نسخه باید در دو فایل جداگانه در اکشن بیلد میشدن — اصلاح کن».
+- **جستجوی وب و کالبدشکافی علت اصلی (Root Cause):**
+  1. در `Run #47428741886`، گام `Upload release APKs` از یک فراخوانی واحد `actions/upload-artifact@v4` با نام `BigRocket-release-apks` استفاده می‌کرد و هر دو فایل `BigRocket-arm64-v8a.apk` و `BigRocket-armeabi-v7a.apk` را درون **یک فایل فشردهٔ واحد ۹۲.۸۵ مگابایتی** در بخش `Artifacts` صفحهٔ GitHub Actions قرار می‌داد.
+  2. علاوه بر آن، اجرای یک‌جای `./gradlew assembleRelease -PbrAbis="arm64-v8a,armeabi-v7a"` باعث می‌شد پوشهٔ `app/src/main/assets/aether/` هر دو معماری را هم‌زمان در دل هر دو APK بسته‌بندی کند (`assets/aether/armeabi-v7a/libaether.so` با حجم ۶.۷ مگابایت داخل نسخهٔ ۶۴ بیتی و `assets/aether/arm64-v8a/libaether.so` با حجم ۹.۹ مگابایت داخل نسخهٔ ۳۲ بیتی قرار گرفته بود!).
+  3. جستجوی وب در ریلیزهای رسمی `actions/upload-artifact` نشان داد نسخهٔ جدید **`actions/upload-artifact@v7`** (`v7.0.2` روی Node.js 24) پارامتر رسمی `archive: false` را اضافه کرده است که اجازه می‌دهد هر تک‌فایل `.apk` به عنوان یک Artifact مستقل و مستقیم (حتی بدون لایهٔ اضافی `.zip`) با نام خود فایل در بخش Artifacts اکشن آپلود شود.
+- **آزمون رد با مثال نقض (Counterexample):**
+  - **مثال نقض ۱ (تفاوت کلید امضا در صورت جداسازی بیلدها):** اگر برای هر معماری کلید موقت جداگانه‌ای تولید شود، دو نسخه کلید امضای متفاوت خواهند داشت. -> با ایجاد گام مشترک `Prepare signing key and per-ABI asset stage` پیش از دو گام بیلد، یک فایل کلید واحد (`$RUNNER_TEMP/signing.jks`) ساخته و در هر دو گام استفاده می‌شود.
+  - **مثال نقض ۲ (نشت فایل‌های معماری دیگر یا فایل `.idsig`):** پیش از هر بیلد تک‌معماری (`-PbrAbis=arm64-v8a` و `-PbrAbis=armeabi-v7a`)، دایرکتوری `assets/aether` پاک‌سازی شده و صرفاً باینری همان معماری قرار می‌گیرد و پس از امضا با `unzip -Z1` کنترل می‌شود که هیچ فایلی از معماری دیگر در `lib/` یا `assets/aether/` وجود نداشته باشد؛ فایل `.idsig` نیز حذف می‌شود تا `archive: false` دقیقاً یک فایل `.apk` دریافت کند.
+  - **مثال نقض ۳ (نصب روی بیلد قبلی `b11`):** مقدار `versionCode` به `12` افزایش یافت (`v1.7.0-aether-b12`) تا ارتقای مستقیم روی بیلد قبلی بدون خطای `App not installed` انجام شود.
+- **وضعیت:** **اعمال شد** — در حال پوش و مانیتورینگ بیلد جدید تا سبز شدن کامل و تأیید وجود دو فایل مستقل در Artifacts اکشن.
+
 
 
