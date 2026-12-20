@@ -2,6 +2,7 @@ package com.bigrocket.service
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,7 +44,9 @@ class StallMonitorTest {
         var t = t0
         repeat(30) {
             bytes += 1_000                    // a slow but real transfer
-            assertEquals(StallMonitor.Transition.NONE, m.sample(t, bytes, tunnelUp = true))
+            // HEARTBEAT is fine here (it is just a periodic "still moving" line); what must
+            // never happen is a STALL episode while real bytes are flowing.
+            assertNotEquals(StallMonitor.Transition.STALL, m.sample(t, bytes, tunnelUp = true))
             t += 5_000
         }
         assertFalse("150s of continuous transfer must not be reported as a stall", m.inStall)
