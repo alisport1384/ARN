@@ -150,9 +150,17 @@ jobs:
             echo "::error::missing app/src/main/assets/server_entries.txt"
             ok=0
           fi
-          # Nothing from the other architecture may exist in this job's tree at all.
-          if ls app/src/main/jniLibs/ | grep -qvx "${ABI}"; then
-            echo "::error::jniLibs contains an ABI this job must not build: $(ls app/src/main/jniLibs/ | tr '\n' ' ')"
+          # Nothing from the other architecture may exist in this job's tree at all. Checked
+          # over FILES, not directory names: an empty directory left behind by a tool is
+          # harmless and must not fail the build, a .so for the other ABI is not.
+          stray="$(find app/src/main/jniLibs -type f -name '*.so' -not -path "app/src/main/jniLibs/${ABI}/*" | head -5)"
+          if [ -n "$stray" ]; then
+            echo "::error::jniLibs carries native libraries for another ABI: $stray"
+            ok=0
+          fi
+          stray_asset="$(find app/src/main/assets/aether -type f -name 'libaether.so' -not -path "app/src/main/assets/aether/${ABI}/*" | head -5)"
+          if [ -n "$stray_asset" ]; then
+            echo "::error::assets/aether carries an engine for another ABI: $stray_asset"
             ok=0
           fi
           exit $((1 - ok))

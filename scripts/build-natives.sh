@@ -319,8 +319,17 @@ build_aether() {
     echo "    installed libaether.so for ${abi} (jniLibs + assets fallback)"
   }
 
-  build_aether_abi "arm64-v8a"   "aarch64-linux-android"
-  build_aether_abi "armeabi-v7a" "armv7-linux-androideabi"
+  # Driven by ABIS (i.e. by BR_ABIS), never hard-coded: a per-architecture CI job that built
+  # the other architecture here would spend minutes of Rust compile on a binary it must not
+  # ship, and would leave that architecture's libaether.so sitting in jniLibs/ for the next
+  # Gradle invocation to find (exactly what the workflow's ABI purity check catches).
+  for abi in "${ABIS[@]}"; do
+    case "${abi}" in
+      arm64-v8a)   build_aether_abi "arm64-v8a"   "aarch64-linux-android" ;;
+      armeabi-v7a) build_aether_abi "armeabi-v7a" "armv7-linux-androideabi" ;;
+      *) echo "ERROR: unsupported ABI '${abi}'" >&2; exit 2 ;;
+    esac
+  done
 
   # Free multi-GB Rust build intermediates once both ABIs are installed.
   rm -rf "${CARGO_TARGET_DIR}" || true
