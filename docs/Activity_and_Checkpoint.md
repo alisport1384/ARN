@@ -130,3 +130,118 @@
 
 
 
+
+---
+
+### فعالیت ۹: درخواست جدید کاربر — «Direct + Xray مثل v2rayNG پایدار نیست» + دو بیلد جدا در اکشن
+
+#### ۹.۱ چک‌پوینت درخواست (تفکیک دقیق)
+
+| # | خواستهٔ کاربر | تفسیر من | وضعیت |
+|---|---|---|---|
+| ۹.۱.۱ | «ببین چرا حالت direct+xray اتصال دائم مثل v2rayng نداره» | دو نشانهٔ جدا: (الف) وصل است ولی ترافیک درست عبور نمی‌کند، (ب) اتصالِ سالم بعد از بی‌کاری خودش می‌میرد | ✔️ هر دو در کد ریشه‌یابی شد |
+| ۹.۱.۲ | «نمونه کانفیگ رو می‌فرستم … با همه کانفیگ‌ها اتصال درستی نداره» | کانفیگ نمونه = VLESS+WS+TLS روی CDN کلودفلر با DoH + hijack DNS + block UDP؛ یعنی مسئله «همه‌جا» است نه «این یک کانفیگ» → باید در لایهٔ تولید کانفیگ runtime حل شود | ✔️ علت پیدا شد |
+| ۹.۱.۳ | «میخوام مثل v2rayng قوی باشه» | برابری رفتاری در سه نقطه: DNS داخل تونل، سیاست UDP، و زمان‌های بقای جریان | ✔️ با `XrayTuning` پیاده شد |
+| ۹.۱.۴ | «بعد از اتمام کارت حتما پوش کن» | کامیت روی `main` همین ریپو (`alisport1384/ARN`) | ✔️ |
+| ۹.۱.۵ | «پایش کن تا ۲ نسخه معماری به صورت جداگانه در اکشن بیلد بشن» | دو **job** جدا (نه دو step) + مانیتورینگ تا سبز شدن | ✔️ (نتیجه در ۹.۸) |
+| ۹.۱.۶ | دستور دائمی: هر فعالیت + علت تایید/رد در همین فایل | همین بخش | ✔️ |
+
+#### ۹.۲ نقشهٔ تصمیم‌گیری مرحله‌به‌مرحله
+
+1. **بررسی فایل گزارش قبلی:** `docs/Activity_and_Checkpoint.md` وجود داشت → ابتدا خوانده شد،
+   سپس **تکمیل** شد (نه بازنویسی). ✔️
+2. **کلون ریپو و نقشه‌برداری کد:** ۴۳۶۵ فایل، ۲۱۵ فایل Kotlin، مسیر دادهٔ
+   TUN → TunPacketRouter → Tcp/UdpRelayEngine → Xray(`1839`) → `dialerProxy` → Bonding(`12347`).
+3. **بازرسی کانفیگ نمونه:** JSON کامل v2rayNG (نسخهٔ ۲۶.۲.۶) با `dns` DoH، `routing` با
+   hijack پورت ۵۳، `block UDP` و `policy` — یعنی مرجع «کارکردن» سه چیز دارد که runtime ما ندارد.
+4. **کدخوانی حلقهٔ تولید کانفیگ:** `XrayConfigBuilder` عمداً `dns/routing/policy` را دور
+   می‌ریخت (دلیلش نبود دیتابیس geo بود).
+5. **کدخوانی مسیر DNS داده:** `TcpRelayEngine:278/283` مقصد را همیشه IP می‌دهد →
+   رزولوشن کامل در گوشی، از طریق TUN، به‌صورت UDP:53 داخل VLESS/WS.
+6. **کدخوانی دروازهٔ فیزیکی:** `BondingSocksServer` با `RELAY_READ_TIMEOUT_MS = 20_000` روی
+   **کل عمر** هر دو جهت.
+7. **بررسی اینکه واک‌داگ هست یا نه:** `UpstreamSupervisor` از قبل ری‌استارت با بک‌آف، پراب
+   دوره‌ای و واکنش به تغییر شبکه را دارد → **تصمیم: دوباره‌سازی نکنم** (مثال نقض: دو مکانیزم
+   رقیب روی یک زنجیره). به‌جایش، اثبات آمادگی با DNS و اثر تنظیمات در `needsRestart`.
+8. **پیاده‌سازی** (۵ فایل main + ۲ فایل تست + ۳ اسکریپت + workflow) و **اعتبارسنجی لوکال**.
+9. **بازسازی CI به دو job + job امضا**، سپس پوش و مانیتورینگ.
+
+#### ۹.۳ فعالیت‌ها و علت تایید/رد هر کدام
+
+| # | فعالیت | نتیجه | تایید/رد | علت |
+|---|---|---|---|---|
+| ۹.۳.۱ | تشخیص «DNS از مسیر UDP» با مقایسهٔ کانفیگ مرجع و `XrayConfigBuilder` | قطعی | ✔️ تایید | سه شاهد مستقل: کد relay (IP-only)، کانفیگ کاربر (DoH+hijack)، و کامنت خودِ `XrayConfigBuilder` که می‌گوید dns/routing دور ریخته می‌شود |
+| ۹.۳.۲ | افزودن `XrayTuning` + `XrayTuningStore` | فایل‌های جدید | ✔️ تایید | تنظیمات باید خارج از کد و بدون کامپایل مجدد قابل تغییر باشند؛ `normalizeDns` جلوی برگشت به UDP خام را می‌گیرد |
+| ۹.۳.۳ | بازسازی `dns` + `routing` + `policy` در `XrayConfigBuilder` | ۵ outbound، ۴ رول | ✔️ تایید | آینهٔ رفتار مرجع؛ بدون `geoip:`/`geosite:` (دیتابیس همراه اپ نیست) |
+| ۹.۳.۴ | رد ایدهٔ «پر کردن geoip.dat در APK» | انجام نشد | ❌ رد | ~۷ مگابایت حجم اضافه + به‌روزرسانی ماهانه؛ رول‌های CIDR همان کار را برای LAN می‌کنند |
+| ۹.۳.۵ | ارتقای `soTimeout` از ۲۰ ثانیهٔ همیشگی به «۲۰ ثانیه تا اولین بایت، بعد ۳۰۰ ثانیه» | `pipe()` + `keepAlive` | ✔️ تایید | مثال نقض: هندشیک گیرکرده باید همان ۲۰ ثانیه بماند — که می‌ماند، چون بودجهٔ اول فقط تا اولین بایت است |
+| ۹.۳.۶ | افزودن `NetProbe.dnsThroughSocks` (کوئری A واقعی روی UDP ASSOCIATE) | تست زندهٔ DNS | ✔️ تایید | تنها راه اثبات اینکه hijack پورت ۵۳ کار می‌کند؛ پراب IP-only این را ثابت نمی‌کرد |
+| ۹.۳.۷ | fatal نکردن شکست پراب DNS | فقط لاگ + پیام صریح | ✔️ تایید | زنجیره‌ای که هسته‌اش سالم است را نباید در حلقهٔ ری‌استارت انداخت؛ بعضی اپ‌ها رزولور خودشان را دارند |
+| ۹.۳.۸ | لحاظ کردن `XrayTuning` در `needsRestart` | fingerprint ترکیبی | ✔️ تایید | وگرنه تغییر رزولور تا ری‌کانکت بعدی بی‌اثر می‌ماند و «تنظیم خراب است» به‌نظر می‌رسید |
+| ۹.۳.۹ | ساخت واک‌داگ دوم در `EmbeddedXrayRuntime` | انجام نشد | ❌ رد | `UpstreamSupervisor` همین کار را با بک‌آف و پراب دوره‌ای انجام می‌دهد؛ دوتا شدن = ری‌استارت‌های رقیب |
+| ۹.۳.۱۰ | `BR_ABIS` در `stage-prebuilt-natives.sh`/`build-natives.sh`/`build-xray.sh` | هر job فقط ABI خودش | ✔️ تایید | نصف زمان CI + حذف کامل امکان آلودگی متقابل |
+| ۹.۳.۱۱ | شکست بیلد به‌خاطر نبود APK بیگ‌راکت (ریپوی خصوصی ARN4 → 404) | WARNING + ادامه | ✔️ تایید | هر ۴ کتابخانه در همان اجرا از سورس ساخته می‌شوند و «Verify natives» دروازهٔ نهایی است؛ شکست فوری یعنی ریپوی تازه هیچ‌وقت سبز نمی‌شود |
+| ۹.۳.۱۲ | بازنویسی workflow به matrix (دو job) + job امضا/انتشار | ۳ job | ✔️ تایید | خواستهٔ صریح کاربر؛ امضا در job سوم تا هر دو APK **یک** گواهی داشته باشند |
+| ۹.۳.۱۳ | بالا بردن `versionCode` از ۱۲ به ۱۳ | `1.7.0-aether-b13` | ✔️ تایید | تگ `b12` از قبل گرفته شده؛ نصب روی بیلد قبلی نباید `App not installed` بدهد |
+
+#### ۹.۴ شکست‌ها و علت‌ها (آنچه مطمئن بودم و شکست خورد)
+
+1. **«تست‌ها را لوکال اجرا می‌کنم تا قبل از پوش مطمئن شوم» — دو بار شکست خورد.**
+   * شکست اول: `/tmp` در این سندباکس یک tmpfs با سقف ~۱ گیگابایت است و Gradle/SDK آن را
+     پر کرد (`No space left on device`). **علت:** مسیر کش را روی فایل‌سیستم ریشه (`/var/tmp`)
+     بردم.
+   * شکست دوم: `Toolchain installation '/usr/lib/jvm/java-21-openjdk-amd64' does not provide
+     the required capabilities: [JAVA_COMPILER]`. **علت:** آن مسیر یک JRE بدون `javac` بود؛
+     یک JDK کامل (Temurin 21) در `/var/tmp/br/jdk` نصب و `JAVA_HOME` به آن داده شد.
+   * شکست سوم: داِم Gradle با `-Xmx1000m` روی ۱ گیگ رم کشته شد. **علت:** رم سندباکس؛ با
+     `-Xmx600m -XX:MaxMetaspaceSize=280m` و `-XX:+UseSerialGC` بیلد کامل شد.
+2. **«کامپایل Kotlin را با `--offline` تمام می‌کنم»** — شکست در `compileDebugNavigationResources`
+   با «No cached version of com.android.tools.build:aapt2». **علت:** کش خالی بود؛ بدون
+   `--offline` حل شد.
+3. **«یک job با دو step هم کافی است چون کاربر دو آرتیفکت می‌خواست»** — رد شد. **علت:** خواستهٔ
+   صریح «به صورت جداگانه بیلد بشن» است؛ در یک job، شکست معماری ۳۲ بیتی نتیجهٔ ۶۴ بیتی را هم
+   پنهان می‌کند و هر دو بیلد ناچار به اشتراک یک workspaceاند.
+4. **«امضا داخل هر job بیلد انجام شود»** — رد شد. **علت (مثال نقض):** بدون سکرت
+   `KEYSTORE_BASE64` هر job کلید موقت جدا می‌سازد ⇒ دو APK با دو گواهی ⇒ اندروید نصب روی
+   دیگری را رد می‌کند. پس امضا به job سوم منتقل شد و با `apksigner verify --print-certs` روی
+   هر دو فایل اثبات می‌شود.
+
+#### ۹.۵ اعتبارسنجی لوکال (قبل از پوش)
+
+```
+./gradlew :app:testDebugUnitTest -PbrAbis=arm64-v8a   →  BUILD SUCCESSFUL
+29 suites / 255 tests / 0 failures   (قبلاً 26 suite / 231 test)
+  XrayConfigBuilderTest: 15 test (۷ جدید) — DNS/routing/policy/udp/sniff
+  XrayTuningTest:         5 test (جدید)  — رد رزولور UDP خام و فالبکِ تکراری
+scripts/stage-prebuilt-natives.sh arm64-v8a           →  OK (با هشدار ۴۰۴، ادامه داد)
+bash -n scripts/*.sh                                  →  بدون خطا
+```
+
+#### ۹.۶ فایل‌های تغییر‌یافته
+
+| فایل | نوع تغییر |
+|---|---|
+| `app/src/main/java/com/bigrocket/service/XrayTuning.kt` | جدید — مدل سیاست DNS/UDP/routing + اعتبارسنجی |
+| `app/src/main/java/com/bigrocket/service/XrayTuningStore.kt` | جدید — ذخیره‌سازی همگام در SharedPreferences |
+| `app/src/main/java/com/bigrocket/service/XrayConfigBuilder.kt` | بازسازی: `dns`, `routing`, `policy`, `dns-out`, `direct`, `block` |
+| `app/src/main/java/com/bigrocket/service/EmbeddedXrayRuntime.kt` | پاس دادن tuning، fingerprint ترکیبی، اثبات DNS پس از آمادگی |
+| `app/src/main/java/com/bigrocket/service/BondingSocksServer.kt` | `RELAY_FIRST_BYTE_TIMEOUT_MS` / `RELAY_IDLE_TIMEOUT_MS` + keepAlive |
+| `app/src/main/java/studio/cluvex/aether/core/NetProbe.kt` | `dnsThroughSocks` + سازندهٔ کوئری/پارسر SOCKS-UDP |
+| `app/src/test/java/com/bigrocket/XrayConfigBuilderTest.kt` | به‌روزرسانی انتظارات + ۷ تست جدید |
+| `app/src/test/java/com/bigrocket/XrayTuningTest.kt` | جدید — ۵ تست |
+| `scripts/stage-prebuilt-natives.sh` | تحمل نبود APK بیگ‌راکت (با دروازهٔ Verify) |
+| `scripts/build-natives.sh`, `scripts/build-xray.sh` | پشتیبانی `BR_ABIS` |
+| `.github/workflows/build.yml` | بازنویسی به ۲ job معماری + job امضا/انتشار |
+| `app/build.gradle.kts` | `versionCode = 13` |
+| `README.md` | توضیح ساختار جدید CI |
+| `docs/DirectXray-Stability-fa.md` | جدید — گزارش کامل علت‌یابی و اصلاح |
+
+#### ۹.۷ مستندسازی
+
+`docs/DirectXray-Stability-fa.md` نوشته شد: زنجیرهٔ داده، شاهد خط‌به‌خط هر دو علت، جدول
+اصلاحات، و **آزمون مثال نقض** برای هر تصمیم (شامل مواردی که عمداً دست نخوردند:
+`sockopt`, `mux`, `geoip`, واک‌داگ دوم).
+
+#### ۹.۸ نتیجهٔ CI
+
+*(پایین‌تر، پس از پایان ران، به‌روزرسانی می‌شود.)*

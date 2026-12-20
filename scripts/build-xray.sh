@@ -81,7 +81,18 @@ build_abi() {
   echo "    [${abi}] $(du -h "${out}" | cut -f1) -> ${out}"
 }
 
-build_abi "arm64-v8a"   "arm64" "aarch64-linux-android${API}-clang" "GOFLAGS="
-build_abi "armeabi-v7a" "arm"   "armv7a-linux-androideabi${API}-clang" "GOARM=7"
+# Default: both ABIs. BR_ABIS narrows this to the one architecture a per-architecture CI job
+# is building (same variable the other native scripts read).
+XRAY_ABIS="$(echo "${BR_ABIS:-arm64-v8a armeabi-v7a}" | tr ',' ' ')"
+for wanted in "arm64-v8a" "armeabi-v7a"; do
+  case " ${XRAY_ABIS} " in
+    *" ${wanted} "*) ;;
+    *) echo "==> [xray] skipping ${wanted} (BR_ABIS=${BR_ABIS:-})"; continue ;;
+  esac
+  case "${wanted}" in
+    arm64-v8a)   build_abi "arm64-v8a"   "arm64" "aarch64-linux-android${API}-clang" "GOFLAGS=" ;;
+    armeabi-v7a) build_abi "armeabi-v7a" "arm"   "armv7a-linux-androideabi${API}-clang" "GOARM=7" ;;
+  esac
+done
 
 echo "==> Xray cores installed under ${JNI_DIR}"

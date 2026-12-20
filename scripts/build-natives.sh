@@ -29,7 +29,11 @@ JNI_DIR="${PROJECT_DIR}/app/src/main/jniLibs"
 ASSET_DIR="${PROJECT_DIR}/app/src/main/assets/aether"
 
 API="${ANDROID_API:-26}"
-ABIS=("arm64-v8a" "armeabi-v7a")
+# ABI list. Default: both. Override with BR_ABIS ("arm64-v8a" or "arm64-v8a,armeabi-v7a") so a
+# per-architecture CI job builds only its own slice - half the CPU, and no chance of a job
+# installing an engine for an architecture it is not building.
+read -r -a ABIS <<< "${BR_ABIS:-arm64-v8a armeabi-v7a}"
+ABIS=(${ABIS[@]//,/})
 
 if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME}" ]; then
   echo "ERROR: ANDROID_NDK_HOME is not set or does not exist." >&2

@@ -11,13 +11,46 @@ permissions:
   contents: write   # needed to publish the release at the end
 
 env:
-  # One place for the whole workflow. The Gradle build reads the ABI list from
-  # -PbrAbis, and the split-APK step reads it from here, so they cannot drift apart.
-  ABIS: "arm64-v8a,armeabi-v7a"
+  # NDK every native step links against. One place, because the SDK install step, the Rust
+  # cross-compile and the Go cross-compile all have to agree on it.
+  NDK_VERSION: "26.3.11579264"
+  ANDROID_API: 26
 
 jobs:
+  # ===========================================================================================
+  # 1) TWO ARCHITECTURES, TWO SEPARATE BUILDS
+  #
+  # One job per ABI, run in parallel: two independent logs, two independent artifacts, two
+  # independent failures. Nothing is shared except this file.
+  #
+  # Why this is not "two steps in one job" (the pre-v1.7.1 layout): a single job had to stage
+  # BOTH engines, strip the other ABI's assets before each Gradle invocation, and then rely on
+  # a later unzip check to prove the APKs had not picked up each other's binaries. Two jobs
+  # cannot contaminate each other at all - a `-PbrAbis=<abi>` build only ever sees the one
+  # engine staged by its own job - and a failure in the 32-bit build no longer hides the
+  # 64-bit result (fail-fast: false).
+  # ===========================================================================================
   build:
+    name: ${{ matrix.abi }}
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Unit tests are JVM-only and ABI-independent, so they run once (in the 64-bit job)
+          # instead of twice; the 32-bit job is the one that must stay cheap.
+          - abi: arm64-v8a
+            run_tests: true
+          - abi: armeabi-v7a
+            run_tests: false
+
+    env:
+      ABI: ${{ matrix.abi }}
+      # Read by scripts/stage-prebuilt-natives.sh, build-natives.sh and build-xray.sh: build
+      # ONLY this job's architecture. Without it every script would produce both ABIs in every
+      # job - twice the CPU for a binary the other job throws away.
+      BR_ABIS: ${{ matrix.abi }}
 
     steps:
       - name: Checkout Repository
@@ -37,23 +70,19 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      # The hosted runner's preinstalled Android SDK does not reliably include
-      # very recent platforms/build-tools (compileSdk 37 here), and their
-      # licenses are not pre-accepted. Without this step, "./gradlew assembleDebug"
-      # fails with "You have not accepted the license agreements...".
+      # The hosted runner's preinstalled Android SDK does not reliably include very recent
+      # platforms/build-tools (compileSdk 37 here) and their licenses are not pre-accepted.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          # Google removed the deprecated 'tools' package from the SDK repo
-          # index (2026-09-15); the action's default `packages` input still
-          # requests it, so the step fails before anything else runs. We only
-          # ever used this step for cmdline-tools/platform-tools anyway -
-          # platforms/build-tools/ndk are installed explicitly below.
+          # Google removed the deprecated 'tools' package from the SDK repo index
+          # (2026-09-15); the action's default `packages` input still requests it, so the step
+          # fails before anything else runs. platforms/build-tools/ndk are installed below.
           packages: "platform-tools"
 
       - name: Install required SDK platform & build-tools
         run: |
-          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;26.3.11579264"
+          sdkmanager --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;${NDK_VERSION}"
           yes | sdkmanager --licenses || true
 
       - name: Install Rust toolchain and Android targets
@@ -67,37 +96,30 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      # ---------------------------------------------------------------------------
-      # Natives. Two scripts, in this order:
-      #   stage-prebuilt-natives.sh - the libraries we do not compile ourselves
-      #                               (libpsiphon.so, libxray.so, the runtime .so files).
-      #                               THIS WAS MISSING and is why every run before
-      #                               2026-11-12 failed at :app:verifyAetherEngineAssets
-      #                               with "Missing Psiphon client for arm64-v8a".
-      #   build-natives.sh / build-xray.sh - the ones we do compile; they run after and
-      #                               keep what they produce (the stager never overwrites
-      #                               an existing .so).
-      # ---------------------------------------------------------------------------
-      - name: Stage prebuilt natives (both ABIs)
+      # The libraries we do not compile ourselves (libpsiphon.so, libc++_shared.so, the runtime
+      # .so files) come from the public upstream release APK; BigRocket's own engine libraries
+      # are compiled a few steps below and win over anything staged here. A missing upstream
+      # BigRocket APK is not fatal any more (a fresh repository has no release yet) - the
+      # "Verify natives" step is the gate.
+      - name: Stage prebuilt natives (${{ matrix.abi }})
         env:
-          # Optional. Everything staged here comes from the *public* upstream release, so
-          # no token is required; a PAT in NATIVES_TOKEN only avoids GitHub's anonymous
-          # API rate limit. The workflow's own GITHUB_TOKEN is scoped to this repository
-          # and cannot read another repository's release, which is why it is not used.
+          # Optional: everything staged here comes from a *public* upstream release, so no
+          # token is required; a PAT in NATIVES_TOKEN only avoids GitHub's anonymous API rate
+          # limit. The workflow's own GITHUB_TOKEN is scoped to this repository and cannot
+          # read another repository's release, which is why it is not used.
           GITHUB_TOKEN: ${{ secrets.NATIVES_TOKEN }}
         run: |
           chmod +x scripts/*.sh
-          scripts/stage-prebuilt-natives.sh
+          scripts/stage-prebuilt-natives.sh "${ABI}"
 
       - name: Prepare Aether native sources
         run: |
           chmod +x scripts/fetch-natives.sh scripts/build-natives.sh scripts/build-xray.sh
           scripts/fetch-natives.sh
 
-      - name: Build Aether native cores
+      - name: Build Aether native cores (${{ matrix.abi }})
         env:
-          ANDROID_API: 26
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.3.11579264
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
           APP_PATCHLEVEL: "1.7.0"
         run: scripts/build-natives.sh all
 
@@ -106,29 +128,31 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Build Xray core
+      - name: Build Xray core (${{ matrix.abi }})
         env:
-          ANDROID_API: 26
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.3.11579264
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: scripts/build-xray.sh
 
-      - name: Verify natives for every shipped ABI
+      - name: Verify natives for ${{ matrix.abi }}
         run: |
           ok=1
-          for abi in $(echo "$ABIS" | tr ',' ' '); do
-            for lib in libaether.so libxray.so libpsiphon.so libhev-socks5-tunnel.so; do
-              if [ ! -s "app/src/main/jniLibs/$abi/$lib" ]; then
-                echo "::error::missing app/src/main/jniLibs/$abi/$lib"
-                ok=0
-              fi
-            done
-            if [ ! -s "app/src/main/assets/aether/$abi/libaether.so" ]; then
-              echo "::error::missing app/src/main/assets/aether/$abi/libaether.so"
+          for lib in libaether.so libxray.so libpsiphon.so libhev-socks5-tunnel.so; do
+            if [ ! -s "app/src/main/jniLibs/${ABI}/$lib" ]; then
+              echo "::error::missing app/src/main/jniLibs/${ABI}/$lib"
               ok=0
             fi
           done
+          if [ ! -s "app/src/main/assets/aether/${ABI}/libaether.so" ]; then
+            echo "::error::missing app/src/main/assets/aether/${ABI}/libaether.so"
+            ok=0
+          fi
           if [ ! -s app/src/main/assets/server_entries.txt ]; then
             echo "::error::missing app/src/main/assets/server_entries.txt"
+            ok=0
+          fi
+          # Nothing from the other architecture may exist in this job's tree at all.
+          if ls app/src/main/jniLibs/ | grep -qvx "${ABI}"; then
+            echo "::error::jniLibs contains an ABI this job must not build: $(ls app/src/main/jniLibs/ | tr '\n' ' ')"
             ok=0
           fi
           exit $((1 - ok))
@@ -137,21 +161,102 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Unit tests
-        run: ./gradlew testDebugUnitTest -PbrAbis="$ABIS" --no-daemon --stacktrace
+        if: matrix.run_tests
+        run: ./gradlew testDebugUnitTest -PbrAbis="${ABI}" --no-daemon --stacktrace
 
-      - name: Prepare signing key and per-ABI asset stage
+      - name: Build BigRocket-${{ matrix.abi }}.apk
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ./gradlew assembleRelease -PbrAbis="${ABI}" --no-daemon --stacktrace
+
+          apk=""
+          for candidate in \
+              "app/build/outputs/apk/release/app-${ABI}-release-unsigned.apk" \
+              "app/build/outputs/apk/release/app-${ABI}-release.apk" \
+              "app/build/outputs/apk/release/app-release-${ABI}.apk"; do
+              if [ -s "$candidate" ]; then apk="$candidate"; break; fi
+          done
+          [ -n "$apk" ] || { echo "::error::no APK produced for ${ABI}"; ls -l app/build/outputs/apk/release/; exit 1; }
+
+          # Purity check on the artifact itself, not on the source tree: no native library and
+          # no engine asset from another architecture may be inside it.
+          unzip -Z1 "$apk" > /tmp/listing-${ABI}.txt
+          if grep '^lib/' /tmp/listing-${ABI}.txt | grep -v "^lib/${ABI}/"; then
+            echo "::error::the ${ABI} APK contains native libraries from another ABI"
+            exit 1
+          fi
+          if grep '^assets/aether/' /tmp/listing-${ABI}.txt | grep -v "^assets/aether/${ABI}/"; then
+            echo "::error::the ${ABI} APK contains engine assets from another ABI"
+            exit 1
+          fi
+
+          cp "$apk" "dist/BigRocket-${ABI}-unsigned.apk"
+          echo "built dist/BigRocket-${ABI}-unsigned.apk ($(stat -c%s "dist/BigRocket-${ABI}-unsigned.apk") bytes)"
+
+      # One artifact per architecture, uploaded as the .apk itself (archive: false), so the
+      # Actions page shows two separate APKs instead of one zip holding both.
+      - name: Upload BigRocket-${{ matrix.abi }}.apk
+        uses: actions/upload-artifact@v7
+        with:
+          name: BigRocket-${{ matrix.abi }}-unsigned
+          path: dist/BigRocket-${{ matrix.abi }}-unsigned.apk
+          archive: false
+          if-no-files-found: error
+
+  # ===========================================================================================
+  # 2) ONE SIGNING IDENTITY FOR BOTH APKS
+  #
+  # Signing happens here, once, for both architectures - deliberately NOT inside the two build
+  # jobs. Two jobs that each generate a throwaway key (the default when KEYSTORE_BASE64 is not
+  # configured) would produce two APKs signed by two different identities, and Android refuses
+  # to install one over the other; a user switching from the 32-bit to the 64-bit build would
+  # have to uninstall first. One job, one key, both files.
+  # ===========================================================================================
+  sign-and-release:
+    name: Sign & publish both APKs
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK (for zipalign & apksigner)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Install build-tools
+        run: |
+          sdkmanager --install "build-tools;37.0.0"
+          yes | sdkmanager --licenses || true
+
+      - name: Download both unsigned APKs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: BigRocket-*-unsigned
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          mkdir -p dist "$RUNNER_TEMP/aether-assets-stage"
-          cp -r app/src/main/assets/aether/* "$RUNNER_TEMP/aether-assets-stage/"
-
+          mkdir -p "$RUNNER_TEMP"
           if [ -n "${KEYSTORE_BASE64:-}" ]; then
             echo "signing: using the repository's release key"
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing.jks"
           else
-            echo "signing: KEYSTORE_BASE64 is not set - generating one shared signing key for both ABIs"
+            echo "signing: KEYSTORE_BASE64 is not set - generating one shared test key for both ABIs"
             keytool -genkeypair -keystore "$RUNNER_TEMP/signing.jks" \
               -storepass "bigrocket" -keypass "bigrocket" -alias "bigrocket" \
               -keyalg RSA -keysize 2048 -validity 10000 \
@@ -159,8 +264,9 @@ jobs:
             echo "TEST_KEY=1" >> "$GITHUB_ENV"
           fi
           chmod 600 "$RUNNER_TEMP/signing.jks"
+          ls -l dist/
 
-      - name: Build BigRocket-arm64-v8a.apk
+      - name: Align & sign each APK
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -168,23 +274,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ABI="arm64-v8a"
           BT="$(ls -d "$ANDROID_SDK_ROOT"/build-tools/37.0.0)"
-
-          rm -rf app/src/main/assets/aether app/build/outputs/apk/release
-          mkdir -p "app/src/main/assets/aether/$ABI"
-          cp "$RUNNER_TEMP/aether-assets-stage/$ABI/libaether.so" "app/src/main/assets/aether/$ABI/libaether.so"
-
-          ./gradlew assembleRelease -PbrAbis="$ABI" --no-daemon --stacktrace
-
-          apk=""
-          for candidate in \
-              "app/build/outputs/apk/release/app-$ABI-release-unsigned.apk" \
-              "app/build/outputs/apk/release/app-$ABI-release.apk" \
-              "app/build/outputs/apk/release/app-release-$ABI.apk"; do
-              if [ -s "$candidate" ]; then apk="$candidate"; break; fi
-          done
-          [ -n "$apk" ] || { echo "::error::no APK produced for $ABI"; ls -l app/build/outputs/apk/release/; exit 1; }
 
           if [ -n "${KEYSTORE_BASE64:-}" ]; then
             STORE_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD is not set}"
@@ -196,88 +286,36 @@ jobs:
             ALIAS="bigrocket"
           fi
 
-          aligned="dist/BigRocket-$ABI-aligned.apk"
-          final="dist/BigRocket-$ABI.apk"
-          "$BT/zipalign" -f -p 4 "$apk" "$aligned"
-          "$BT/apksigner" sign --ks "$RUNNER_TEMP/signing.jks" --ks-pass "pass:$STORE_PASS" \
-            --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
-            --out "$final" "$aligned"
-          "$BT/apksigner" verify "$final"
-          rm -f "$aligned" "dist/BigRocket-$ABI.apk.idsig"
-
-          unzip -Z1 "$final" > "$RUNNER_TEMP/listing-$ABI.txt"
-          if grep '^lib/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^lib/$ABI/"; then
-            echo "::error::$final contains native libraries from another ABI"
-            exit 1
-          fi
-          if grep '^assets/aether/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^assets/aether/$ABI/"; then
-            echo "::error::$final contains engine assets from another ABI"
-            exit 1
-          fi
-          echo "built & verified $final ($(stat -c%s "$final") bytes, $ABI only)"
-
-      - name: Build BigRocket-armeabi-v7a.apk
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          ABI="armeabi-v7a"
-          BT="$(ls -d "$ANDROID_SDK_ROOT"/build-tools/37.0.0)"
-
-          rm -rf app/src/main/assets/aether app/build/outputs/apk/release
-          mkdir -p "app/src/main/assets/aether/$ABI"
-          cp "$RUNNER_TEMP/aether-assets-stage/$ABI/libaether.so" "app/src/main/assets/aether/$ABI/libaether.so"
-
-          ./gradlew assembleRelease -PbrAbis="$ABI" --no-daemon --stacktrace
-
-          apk=""
-          for candidate in \
-              "app/build/outputs/apk/release/app-$ABI-release-unsigned.apk" \
-              "app/build/outputs/apk/release/app-$ABI-release.apk" \
-              "app/build/outputs/apk/release/app-release-$ABI.apk"; do
-              if [ -s "$candidate" ]; then apk="$candidate"; break; fi
+          for abi in arm64-v8a armeabi-v7a; do
+            src="dist/BigRocket-${abi}-unsigned.apk"
+            [ -s "$src" ] || { echo "::error::$src was not produced by the $abi job"; exit 1; }
+            aligned="dist/BigRocket-${abi}-aligned.apk"
+            final="dist/BigRocket-${abi}.apk"
+            "$BT/zipalign" -f -p 4 "$src" "$aligned"
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/signing.jks" --ks-pass "pass:$STORE_PASS" \
+              --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" --out "$final" "$aligned"
+            "$BT/apksigner" verify "$final"
+            rm -f "$aligned" "$final.idsig" "$src"
+            echo "signed $final ($(stat -c%s "$final") bytes)"
           done
-          [ -n "$apk" ] || { echo "::error::no APK produced for $ABI"; ls -l app/build/outputs/apk/release/; exit 1; }
 
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            STORE_PASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD is not set}"
-            KEY_PASS="${KEY_PASSWORD:-$STORE_PASS}"
-            ALIAS="${KEY_ALIAS:-bigrocket}"
-          else
-            STORE_PASS="bigrocket"
-            KEY_PASS="bigrocket"
-            ALIAS="bigrocket"
-          fi
-
-          aligned="dist/BigRocket-$ABI-aligned.apk"
-          final="dist/BigRocket-$ABI.apk"
-          "$BT/zipalign" -f -p 4 "$apk" "$aligned"
-          "$BT/apksigner" sign --ks "$RUNNER_TEMP/signing.jks" --ks-pass "pass:$STORE_PASS" \
-            --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
-            --out "$final" "$aligned"
-          "$BT/apksigner" verify "$final"
-          rm -f "$aligned" "dist/BigRocket-$ABI.apk.idsig"
-
-          unzip -Z1 "$final" > "$RUNNER_TEMP/listing-$ABI.txt"
-          if grep '^lib/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^lib/$ABI/"; then
-            echo "::error::$final contains native libraries from another ABI"
-            exit 1
-          fi
-          if grep '^assets/aether/' "$RUNNER_TEMP/listing-$ABI.txt" | grep -v "^assets/aether/$ABI/"; then
-            echo "::error::$final contains engine assets from another ABI"
-            exit 1
-          fi
-          echo "built & verified $final ($(stat -c%s "$final") bytes, $ABI only)"
+          # Both files must carry the SAME signing certificate, or the two architectures cannot
+          # be installed over one another.
+          fp=""
+          for abi in arm64-v8a armeabi-v7a; do
+            this="$("$BT/apksigner" verify --print-certs "dist/BigRocket-${abi}.apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
+            echo "$abi certificate SHA-256: $this"
+            if [ -z "$fp" ]; then fp="$this"; elif [ "$fp" != "$this" ]; then
+              echo "::error::the two APKs are signed by different certificates"; exit 1
+            fi
+          done
 
       - name: Collect checksums
         run: |
           cd dist
           sha256sum BigRocket-arm64-v8a.apk BigRocket-armeabi-v7a.apk | tee SHA256SUMS.txt
           {
-            echo "## Built APKs (Separate per Architecture)"
+            echo "## Built APKs (two separate architecture jobs)"
             echo ""
             echo "| File | Architecture | Size (bytes) | SHA-256 |"
             echo "| --- | --- | ---: | --- |"
@@ -292,6 +330,7 @@ jobs:
       - name: Upload BigRocket-arm64-v8a.apk
         uses: actions/upload-artifact@v7
         with:
+          name: BigRocket-arm64-v8a
           path: dist/BigRocket-arm64-v8a.apk
           archive: false
           if-no-files-found: error
@@ -299,14 +338,15 @@ jobs:
       - name: Upload BigRocket-armeabi-v7a.apk
         uses: actions/upload-artifact@v7
         with:
+          name: BigRocket-armeabi-v7a
           path: dist/BigRocket-armeabi-v7a.apk
           archive: false
           if-no-files-found: error
 
-      # A downloadable APK that only lives in a workflow artifact needs a GitHub login
-      # to fetch, so publish a proper release as well: the two APKs plus the checksums.
+      # A downloadable APK that only lives in a workflow artifact needs a GitHub login to
+      # fetch, so publish a proper release as well: the two APKs plus the checksums.
       - name: Publish release
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -315,41 +355,34 @@ jobs:
           CODE="$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -1)"
           TAG="v${VERSION}-b${CODE}"
           # A heredoc, not NOTES="...". The notes contain a quoted phrase ("the flow dies..."),
-          # and an inner double quote CLOSES a double-quoted shell string: the rest of the text
-          # was then executed as commands and the step died with
-          #     line 20: flow: command not found   (exit 127)
-          # Everything between the delimiter below is literal, quotes and all; the delimiter is
+          # and an inner double quote CLOSES a double-quoted shell string. The delimiter is
           # UNQUOTED on purpose so ${VERSION} and ${CODE} still expand.
           NOTES="$(cat <<NOTES_EOF
           BigRocket ${VERSION} (versionCode ${CODE}) - Aether 1.7.0 Core 2.4.0 + Dual-Radio Address Tunnel.
 
-          UPGRADED EMBEDDED AETHER TO v1.7.0-build.26 (Core 2.4.0):
-            1. EngineReadiness + LiveDataProof Smart Gate: waits for real SOCKS5 service
-               readiness instead of early TCP port bind, and proves bidirectional HTTP data
-               across 3 raced targets without blocking on UDP DNS.
-            2. DpiBrain + Adaptive Smart Mode + SmartPlusMemory: real-time log inspection
-               (UDP block, TLS reset, filtered gateways, API block, damaged identity),
-               early 7s abandon on hopeless UDP rungs, QUIC Version-Negotiation probe,
-               Dual-SIM Iranian SIM (MCC 432) HTTP/2 preference, no forced auto-ECH crash,
-               and per-network / per-operator tactic memory (underlying physical network aware).
-            3. Identity Corruption Immunity: Rust config.rs identity-not-utf8 quarantine patch
-               plus Android IdentityVault UTF-8 validation and Keystore sealing.
-            4. Core 2.4.0 Options & Clean-IP Scanner: Modern/Classic Gool modes, custom Base64
-               ECH config, TLS 1.3 fingerprint/SNI/API customization (Tls24Options), refused
-               VPN-consent recovery dialog, and Cloudflare Clean-IP Scanner integrated with
-               Xray CDN configs (preserving SNI/Host automatically).
-            5. RustSec 1.7.0 Dependency Floors & Go 1.26.3 Psiphon prebuilts for both ABIs.
+          DIRECT + XRAY STABILITY (this build):
+            1. DNS inside the tunnel: the runtime Xray config now carries its own DoH resolver,
+               a port-53 hijack and a UDP policy (XrayTuning), instead of pushing the device's
+               raw UDP lookups into a transport that cannot carry them. This is what made
+               "connected but nothing loads" on CDN/WS profiles.
+            2. The chain hop no longer closes a quiet-but-alive connection after 20s: the
+               handshake budget now applies to the FIRST byte only, then a 300s idle budget.
+               Browsing, WebSockets, SSH and long-polling stop dying on their own.
+            3. Readiness now proves name resolution, not just TCP: an IP-literal probe could
+               pass while every lookup failed.
+            4. CI builds each architecture in its OWN job (two separate runs, two artifacts)
+               and signs both with one identity afterwards.
 
           DUAL-RADIO BONDING + PSIPHON + XRAY CHAINS INTACT:
             All 5 chains (Direct, Direct+Aether, Direct+Xray, Direct+Aether+Xray,
-            Direct+Xray+Aether), AddressTunnel (2.06x single-TLS over Wi-Fi + cellular),
-            VirtualSeparator, PsiphonHop, and XrayPsiphonHop remain preserved.
+            Direct+Xray+Aether), AddressTunnel, VirtualSeparator, PsiphonHop and
+            XrayPsiphonHop remain preserved.
 
-          Two architectures in one release:
+          Two architectures, two separate CI jobs:
             BigRocket-arm64-v8a.apk    - 64-bit ARM (most phones from 2017 on)
             BigRocket-armeabi-v7a.apk  - 32-bit ARM (older / low-end phones)
 
-          Full engineering report: docs/Activity_and_Checkpoint.md
+          Full engineering report: docs/DirectXray-Stability-fa.md and docs/Activity_and_Checkpoint.md
           NOTES_EOF
           )"
           if [ "${TEST_KEY:-0}" = "1" ]; then
@@ -360,6 +393,7 @@ jobs:
           this one - Android refuses an update signed with a different key."
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --draft=false || true
             gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --notes "$NOTES"
           else

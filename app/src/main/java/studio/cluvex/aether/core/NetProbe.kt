@@ -4,10 +4,13 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import android.net.Network
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
@@ -539,6 +542,161 @@ object NetProbe {
             if (ok) return true
         }
         return false
+    }
+
+    /**
+     * Proves that NAME RESOLUTION through the tunnel works, not just TCP.
+     *
+     * BigRocket's relay engines hand the core an IP literal for every flow (a TUN packet
+     * only carries an address), so every lookup the device makes is a UDP:53 datagram
+     * pushed into this listener. On a CDN-fronted VLESS/WS profile the far side cannot
+     * carry that datagram, and an IP-literal probe like [tunnelAlive] still passes - the
+     * tunnel "works" while no app can resolve a name (docs/DirectXray-Stability-fa.md).
+     *
+     * This sends a real DNS query for [queryName] to [dnsHost]:53 through a SOCKS5
+     * UDP ASSOCIATE and requires a well formed answer carrying the same transaction id.
+     * With the runtime config XrayConfigBuilder generates, that query is answered by the
+     * DoH resolver over TCP through the proxy, which is exactly the path that has to be
+     * proven.
+     *
+     * Blocking, bounded by [timeoutMs]; call from a background dispatcher.
+     */
+    fun dnsThroughSocks(
+        socksHost: String,
+        socksPort: Int,
+        dnsHost: String = "1.1.1.1",
+        queryName: String = "example.com",
+        timeoutMs: Int = 6000,
+    ): Boolean {
+        var control: Socket? = null
+        var udp: DatagramSocket? = null
+        try {
+            control = Socket()
+            control.connect(InetSocketAddress(socksHost, socksPort), timeoutMs)
+            control.soTimeout = timeoutMs
+            val out = control.getOutputStream()
+            val input = DataInputStream(control.getInputStream())
+
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greeting = ByteArray(2)
+            input.readFully(greeting)
+            if (greeting[0].toInt() != 0x05 || greeting[1].toInt() != 0x00) return false
+
+            // UDP ASSOCIATE with 0.0.0.0:0; the reply carries the relay endpoint.
+            out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            out.flush()
+            val head = ByteArray(4)
+            input.readFully(head)
+            if (head[0].toInt() != 0x05 || head[1].toInt() != 0x00) return false
+            val relayAddress = when (head[3].toInt() and 0xFF) {
+                0x01 -> {
+                    val b = ByteArray(4)
+                    input.readFully(b)
+                    b.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                }
+                0x03 -> {
+                    val b = ByteArray(input.readUnsignedByte())
+                    input.readFully(b)
+                    String(b, Charsets.US_ASCII)
+                }
+                0x04 -> {
+                    val b = ByteArray(16)
+                    input.readFully(b)
+                    InetAddress.getByAddress(b).hostAddress ?: ""
+                }
+                else -> return false
+            }
+            val relayPort = input.readUnsignedShort()
+            val target = if (relayAddress.isEmpty() || relayAddress == "0.0.0.0" || relayAddress == "::") {
+                socksHost
+            } else {
+                relayAddress
+            }
+            val relay = InetSocketAddress(InetAddress.getByName(target), relayPort)
+
+            val transactionId = 0x2B7C
+            val query = dnsQuery(queryName, transactionId)
+            val datagram = ByteArrayOutputStream().apply {
+                write(0)
+                write(0)
+                write(0) // RSV, RSV, FRAG=0
+                write(0x01) // ATYP: IPv4 literal for the resolver
+                dnsHost.split(".").forEach { octet -> write(octet.toInt() and 0xFF) }
+                write((53 ushr 8) and 0xFF)
+                write(53 and 0xFF)
+                write(query)
+            }.toByteArray()
+
+            udp = DatagramSocket()
+            udp.soTimeout = timeoutMs
+            udp.send(DatagramPacket(datagram, datagram.size, relay))
+
+            val deadline = System.currentTimeMillis() + timeoutMs
+            val buffer = ByteArray(1500)
+            while (System.currentTimeMillis() < deadline) {
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    udp.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    return false
+                }
+                val answer = socksUdpPayload(packet.data, packet.length) ?: continue
+                if (answer.size < 12) continue
+                val id = ((answer[0].toInt() and 0xFF) shl 8) or (answer[1].toInt() and 0xFF)
+                if (id != transactionId) continue
+                val flags = ((answer[2].toInt() and 0xFF) shl 8) or (answer[3].toInt() and 0xFF)
+                val answers = ((answer[6].toInt() and 0xFF) shl 8) or (answer[7].toInt() and 0xFF)
+                return (flags and 0x8000) != 0 && (flags and 0x000F) == 0 && answers > 0
+            }
+            return false
+        } catch (e: Exception) {
+            DiagnosticsLog.d("netprobe", "dns probe through $socksHost:$socksPort failed: ${e.message}")
+            return false
+        } finally {
+            runCatching { control?.close() }
+            runCatching { udp?.close() }
+        }
+    }
+
+    /** One recursion-desired A query for [name]; no EDNS, so every resolver accepts it. */
+    private fun dnsQuery(name: String, transactionId: Int): ByteArray = ByteArrayOutputStream().apply {
+        write((transactionId ushr 8) and 0xFF)
+        write(transactionId and 0xFF)
+        write(0x01)
+        write(0x00) // flags: RD
+        write(0x00)
+        write(0x01) // QDCOUNT
+        repeat(6) { write(0) } // ANCOUNT, NSCOUNT, ARCOUNT
+        for (label in name.split('.')) {
+            if (label.isEmpty()) continue
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            write(bytes.size)
+            write(bytes)
+        }
+        write(0) // root label
+        write(0x00)
+        write(0x01) // QTYPE A
+        write(0x00)
+        write(0x01) // QCLASS IN
+    }.toByteArray()
+
+    /** Strips the SOCKS5 UDP header; null when the datagram is fragmented or malformed. */
+    private fun socksUdpPayload(data: ByteArray, length: Int): ByteArray? {
+        if (length < 10) return null
+        if ((data[2].toInt() and 0xFF) != 0) return null
+        val headerLength = when (data[3].toInt() and 0xFF) {
+            0x01 -> 4 + 4
+            0x04 -> 4 + 16
+            0x03 -> {
+                if (length < 5) return null
+                4 + 1 + (data[4].toInt() and 0xFF)
+            }
+            else -> return null
+        }
+        val start = headerLength + 2
+        if (length <= start) return null
+        return data.copyOfRange(start, length)
     }
 
     /** Turns a 2-letter ISO country code into its flag emoji. */

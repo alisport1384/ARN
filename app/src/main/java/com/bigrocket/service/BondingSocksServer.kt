@@ -55,13 +55,24 @@ class BondingSocksServer(
         // Consecutive failed UDP sends on the pinned socket before the association is
         // moved to a path that works (a dead Network object fails every send).
         private const val UDP_SEND_FAILURES_TO_REPIN = 3
-        // Section: bounds how long a TCP relay direction blocks with no data at all after the
+        // Section: bounds how long a TCP relay direction waits for its FIRST byte after the
         // connection is established - separate from CONNECT_TIMEOUT_MS, which only bounds the
-        // initial handshake. Well under Aether's own ~90s internal TLS-handshake timeout
-        // observed in practice, so our own relay fails fast and Aether's retry/reconnect logic
-        // gets a chance to try again (a different edge, a different path) sooner rather than
-        // waiting out a much longer OS-level TCP stall.
-        private const val RELAY_READ_TIMEOUT_MS = 20_000
+        // TCP connect itself. Well under Aether's own ~90s internal TLS-handshake timeout
+        // observed in practice, so our own relay fails fast and the engine's retry/reconnect
+        // logic gets a chance to try again (a different edge, a different path) sooner rather
+        // than waiting out a much longer OS-level TCP stall.
+        private const val RELAY_FIRST_BYTE_TIMEOUT_MS = 20_000
+        // ...and this is the budget once a direction has carried at least one byte.
+        //
+        // The handshake budget above used to apply to the WHOLE relay life, which meant any
+        // connection that went quiet for 20s was closed by us: a loaded page's keep-alive
+        // connection, a WebSocket, an SSH session, a long-poll, an idle-but-alive Xray WS
+        // stream. The user-visible result was "the tunnel drops by itself and only a manual
+        // reconnect brings it back", which is precisely the Direct+Xray complaint this fixes
+        // (docs/DirectXray-Stability-fa.md). A proven direction gets idle time instead of
+        // handshake time; 300s matches the connIdle that XrayConfigBuilder pins on the core,
+        // so the two layers agree instead of fighting each other.
+        private const val RELAY_IDLE_TIMEOUT_MS = 300_000
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val UDP_RECEIVE_TIMEOUT_MS = 1000
     }
@@ -319,10 +330,14 @@ class BondingSocksServer(
 
         val remoteIn = remote.getInputStream()
         val remoteOut = remote.getOutputStream()
-        runCatching { client.soTimeout = RELAY_READ_TIMEOUT_MS }
+        runCatching { client.soTimeout = RELAY_FIRST_BYTE_TIMEOUT_MS }
 
-        val upload = scope.launch { pipe(clientIn, remoteOut, "upload dest=$destHost:$destPort") }
-        val download = scope.launch { pipe(remoteIn, clientOut, "download dest=$destHost:$destPort") }
+        val upload = scope.launch {
+            pipe(clientIn, remoteOut, client, "upload dest=$destHost:$destPort")
+        }
+        val download = scope.launch {
+            pipe(remoteIn, clientOut, remote, "download dest=$destHost:$destPort")
+        }
         upload.join()
         download.join()
 
@@ -365,7 +380,11 @@ class BondingSocksServer(
                     connectTimeoutMs = timeoutMs,
                     label = "path3-tcp",
                 )
-                connected.soTimeout = RELAY_READ_TIMEOUT_MS
+                connected.soTimeout = RELAY_FIRST_BYTE_TIMEOUT_MS
+                // Keep the carrier's NAT mapping alive while the relay is quiet: without it a
+                // mobile NAT can evict the flow during a pause and the next byte is lost, which
+                // looks exactly like a reset from the far side.
+                runCatching { connected.keepAlive = true }
                 return picked to connected
             } catch (e: Exception) {
                 lastError = e
@@ -379,22 +398,35 @@ class BondingSocksServer(
         throw lastError ?: IOException("No usable network")
     }
 
-    private fun pipe(from: InputStream, to: OutputStream, label: String) {
+    /**
+     * One direction of a relayed connection.
+     *
+     * [socket] is the socket this direction READS from (the local client for upload, the remote
+     * for download); its read timeout is what gets promoted from [RELAY_FIRST_BYTE_TIMEOUT_MS]
+     * to [RELAY_IDLE_TIMEOUT_MS] as soon as the first byte proves the direction is usable.
+     */
+    private fun pipe(from: InputStream, to: OutputStream, socket: Socket, label: String) {
         val buffer = ByteArray(16 * 1024)
+        var carried = false
         try {
             while (true) {
                 val n = from.read(buffer)
                 if (n < 0) break
+                if (!carried) {
+                    carried = true
+                    runCatching { socket.soTimeout = RELAY_IDLE_TIMEOUT_MS }
+                }
                 to.write(buffer, 0, n)
                 to.flush()
                 TrafficStats.recordBytes(n)
             }
         } catch (_: SocketTimeoutException) {
-            // Section: no response within RELAY_READ_TIMEOUT_MS - most likely the remote (or a
-            // DPI box in between) silently dropped the connection post-handshake rather than
-            // resetting it, which a bare TCP read would otherwise block on indefinitely. Logged
-            // distinctly from a normal close so this is visible without needing full verbosity.
-            AppLogger.log("Path3", "relay timeout ($label) after ${RELAY_READ_TIMEOUT_MS}ms idle")
+            // Section: no response within the active budget - most likely the remote (or a
+            // DPI box in between) silently dropped the connection rather than resetting it,
+            // which a bare TCP read would otherwise block on indefinitely. Logged distinctly
+            // from a normal close so this is visible without needing full verbosity.
+            val budget = if (carried) RELAY_IDLE_TIMEOUT_MS else RELAY_FIRST_BYTE_TIMEOUT_MS
+            AppLogger.log("Path3", "relay timeout ($label) after ${budget}ms with no data (carried=${carried})")
         } catch (_: Exception) {
         } finally {
             runCatching { to.flush() }

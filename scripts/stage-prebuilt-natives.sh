@@ -35,6 +35,15 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${WORK:-${REPO}/../work/up}"
 GOOD_GO_MARKER="go1.26"
+# A fresh copy of this repository (a new repo, a re-import, a fork) has no release of its own
+# yet, and BigRocket's own release host may be a different, private repository that this run's
+# token cannot read at all. Neither is a reason to fail the build any more:
+# scripts/build-natives.sh builds libhev-socks5-tunnel.so, libaethertun.so and libaether.so from
+# source and scripts/build-xray.sh builds libxray.so, i.e. EVERY entry of BIGROCKET_LIBS is
+# produced later in the same run, and the workflow's "Verify natives" step (plus Gradle's own
+# verifyAetherEngineAssets) fails the build if any of them is missing afterwards. Set
+# ALLOW_MISSING_BIGROCKET=0 to keep the old hard failure.
+ALLOW_MISSING_BIGROCKET="${ALLOW_MISSING_BIGROCKET:-1}"
 
 UPSTREAM_BASE="${UPSTREAM_BASE:-https://github.com/QW-AI-Code/Aether/releases/download/v1.7.0-build.26}"
 UPSTREAM_APK="Aether-1.7.0-%s.apk"
@@ -153,21 +162,30 @@ for abi in "${ABIS[@]}"; do
     # libaethertun.so, and with a libhev-socks5-tunnel.so built against a different
     # JNI contract. Skip anything this run already built from source.
     br="$WORK/bigrocket-$abi.apk"
-    fetch "$(printf "$BIGROCKET_BASE/$BIGROCKET_APK" "$abi")" "$br" \
-        || { echo "stage-prebuilt-natives: cannot download the BigRocket $abi APK" >&2; exit 1; }
-    rm -rf "$STAGE/br-$abi"
-    unzip -o -q "$br" "lib/$abi/*" -d "$STAGE/br-$abi" \
-        || { echo "stage-prebuilt-natives: BigRocket $abi APK has no lib/$abi/" >&2; exit 1; }
-    for name in "${BIGROCKET_LIBS[@]}"; do
-        src="$STAGE/br-$abi/lib/$abi/$name"
-        [ -s "$src" ] || { echo "stage-prebuilt-natives: BigRocket $abi APK has no $name" >&2; exit 1; }
-        if [ -s "$jni/$name" ]; then
-            echo "    keep  $name (already present - produced by an earlier step)"
-        else
-            cp "$src" "$jni/$name"
-            echo "    add   $name (BigRocket $abi)"
-        fi
-    done
+    if fetch "$(printf "$BIGROCKET_BASE/$BIGROCKET_APK" "$abi")" "$br"; then
+        rm -rf "$STAGE/br-$abi"
+        unzip -o -q "$br" "lib/$abi/*" -d "$STAGE/br-$abi" \
+            || { echo "stage-prebuilt-natives: BigRocket $abi APK has no lib/$abi/" >&2; exit 1; }
+        for name in "${BIGROCKET_LIBS[@]}"; do
+            src="$STAGE/br-$abi/lib/$abi/$name"
+            [ -s "$src" ] || { echo "stage-prebuilt-natives: BigRocket $abi APK has no $name" >&2; exit 1; }
+            if [ -s "$jni/$name" ]; then
+                echo "    keep  $name (already present - produced by an earlier step)"
+            else
+                cp "$src" "$jni/$name"
+                echo "    add   $name (BigRocket $abi)"
+            fi
+        done
+    elif [ "$ALLOW_MISSING_BIGROCKET" = "1" ]; then
+        echo "stage-prebuilt-natives: WARNING - cannot download the BigRocket $abi APK" >&2
+        echo "stage-prebuilt-natives:   ($(printf "$BIGROCKET_BASE/$BIGROCKET_APK" "$abi"))" >&2
+        echo "stage-prebuilt-natives:   continuing: build-natives.sh + build-xray.sh compile all of" >&2
+        echo "stage-prebuilt-natives:   ${BIGROCKET_LIBS[*]} for this ABI in this same run, and the" >&2
+        echo "stage-prebuilt-natives:   'Verify natives' step fails the build if one is still missing." >&2
+    else
+        echo "stage-prebuilt-natives: cannot download the BigRocket $abi APK" >&2
+        exit 1
+    fi
 
     # --- 2. the Psiphon client must be a Go 1.26 build -----------------------------
     # `strings ... | grep -q` is a trap under pipefail: grep exits at the first match,

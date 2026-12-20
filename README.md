@@ -47,8 +47,11 @@ before building:
 scripts/stage-prebuilt-natives.sh arm64-v8a armeabi-v7a
 ```
 
-`make` CI (`.github/workflows/build.yml`) does the whole thing on every push to `main`: stages the
-natives, builds both ABIs, runs the tests, signs the APKs and publishes a release.
+CI (`.github/workflows/build.yml`) does the whole thing on every push to `main`, and it builds the
+two architectures **in two separate jobs**: `arm64-v8a` and `armeabi-v7a` each stage, compile and
+package their own ABI (own runner, own log, own artifact), then a third job signs both APKs with one
+identity and publishes the release. A failure in one architecture no longer hides the result of the
+other.
 
 ## Downloads
 

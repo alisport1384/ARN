@@ -79,7 +79,11 @@ object EmbeddedXrayRuntime {
                 AppLogger.log("Xray", "starting core (socks=$SOCKS_PORT chainPort=$chainPort)")
                 val raw = XrayConfigStore.read(app)
                     ?: error("هیچ پیکربندی Xray ثبت نشده است - ابتدا کانفیگ را در صفحه اصلی ذخیره کنید")
-                val configJson = XrayConfigBuilder.build(raw, SOCKS_PORT, chainPort)
+                // DNS / UDP policy is part of the runtime config, not of the user's server
+                // entry: a config saved before these settings existed still has to start
+                // with them (see XrayTuning for why they are not optional).
+                val tuning = XrayTuningStore.read(app)
+                val configJson = XrayConfigBuilder.build(raw, SOCKS_PORT, chainPort, tuning)
                 val configFile = File(app.filesDir, CONFIG_FILE)
                 configFile.writeText(configJson)
 
@@ -91,7 +95,7 @@ object EmbeddedXrayRuntime {
                     ensureCurrent(gen)
                     process = proc
                     activeChainPort = chainPort
-                    activeConfigFingerprint = raw.hashCode()
+                    activeConfigFingerprint = fingerprint(raw, tuning)
                 }
                 engine = proc
                 proc.start(configFile.absolutePath)
@@ -114,6 +118,23 @@ object EmbeddedXrayRuntime {
                 // its server is reachable. Readiness is a real request that came back.
                 if (!verifyTunnel(proc)) {
                     error("Xray did not carry any traffic (server unreachable or config rejected)")
+                }
+                // TCP through the core proves the server is reachable; it does NOT prove the
+                // device can resolve anything, and a profile with a broken DNS path is the
+                // single most common "connected but nothing loads" report. Deliberately not
+                // fatal: the core is up and some apps bring their own resolver, so a failing
+                // name lookup is logged loudly instead of tearing the chain down in a loop.
+                val dnsOk = BoundedCall.run(VERIFY_LIVENESS_CAP_MS) {
+                    NetProbe.dnsThroughSocks(SOCKS_HOST, SOCKS_PORT)
+                } == true
+                if (dnsOk) {
+                    AppLogger.log("Xray", "dns path proven: udp:53 hijacked and answered over DoH inside the tunnel")
+                } else {
+                    AppLogger.log(
+                        "Xray",
+                        "dns path NOT proven: names resolved through the tunnel are failing; " +
+                            "check the DoH resolver in Xray tuning (the tunnel itself is up)",
+                    )
                 }
                 synchronized(lock) {
                     ensureCurrent(gen)
@@ -224,6 +245,14 @@ object EmbeddedXrayRuntime {
         AppLogger.log("Xray", "core stopped")
     }
 
+    /**
+     * Identity of "the config this core was started with": the user's server entry plus the
+     * DNS/UDP tuning. Both are baked into the runtime JSON, so a change to either must
+     * restart the core - a tuned resolver that only takes effect on the next reconnect would
+     * look like the setting does nothing.
+     */
+    private fun fingerprint(raw: String, tuning: XrayTuning): Int = raw.hashCode() * 31 + tuning.hashCode()
+
     fun isRunning(): Boolean = process?.isAlive() == true
 
     fun isTrafficReady(): Boolean = _trafficReady.value
@@ -241,9 +270,11 @@ object EmbeddedXrayRuntime {
             AppLogger.log("Xray", "needsRestart: chainPort $activeChainPort -> $chainPort")
             return true
         }
-        val fingerprint = XrayConfigStore.read(context.applicationContext)?.hashCode() ?: 0
-        val changed = fingerprint != activeConfigFingerprint
-        if (changed) AppLogger.log("Xray", "needsRestart: saved config changed")
+        val raw = XrayConfigStore.read(context.applicationContext)
+        val tuning = XrayTuningStore.read(context.applicationContext)
+        val current = if (raw == null) 0 else fingerprint(raw, tuning)
+        val changed = current != activeConfigFingerprint
+        if (changed) AppLogger.log("Xray", "needsRestart: saved config or Xray tuning changed")
         return changed
     }
 }
