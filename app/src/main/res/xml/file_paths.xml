@@ -3,4 +3,7 @@
      cache to the system package installer. Nothing else is shared. -->
 <paths>
     <cache-path name="updates" path="updates/" />
+    <!-- Diagnostic exports that the user explicitly asks to share. Written to the cache by
+         LogExporter and handed to whatever app they pick in the share sheet. -->
+    <cache-path name="logs" path="logs/" />
 </paths>

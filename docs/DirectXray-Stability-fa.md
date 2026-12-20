@@ -244,6 +244,19 @@ misc:
   read-write-timeout: 60000
 ```
 
+> **تصحیح (چرخهٔ بعد، با خواندن سورس پارسر هیو):** این جمله **غلط** بود. کلید
+> `read-write-timeout` در `src/hev-config.c` واقعاً پارس می‌شود و به‌عنوان fallback هم به
+> TCP و هم به UDP داده می‌شود:
+> ```c
+> else if (0 == strcmp (key, "read-write-timeout"))
+>     rw_timeout = strtoul (value, NULL, 10);
+> if (tcp_rw_timeout <= 0) tcp_rw_timeout = rw_timeout;
+> if (udp_rw_timeout <= 0) udp_rw_timeout = rw_timeout;
+> ```
+> یعنی مقدار قبلی (`60000`) **اعمال می‌شد** و هر اتصال بی‌کار شصت‌ثانیه‌ای را لایهٔ داده
+> می‌بست — که همان قطعِ وسط کار است. اصلاح (۹۰۰ ثانیه) درست بود، اما دلیلِ نوشته‌شده در این
+> بند نبود. جزئیات و درسِ آن: `docs/DropForensics-fa.md` §۰.
+
 `read-write-timeout` **در فهرست کلیدهای `misc` هیو وجود ندارد**. کلیدهای واقعی
 `tcp-read-write-timeout` و `udp-read-write-timeout` هستند (پیش‌فرض اولی `300000`).
 هیو کلید ناشناس را **بی‌صدا** نادیده می‌گیرد؛ نتیجه: عدد ۶۰ ثانیه‌ای ما هرگز اعمال نشد و

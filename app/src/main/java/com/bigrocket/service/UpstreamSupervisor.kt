@@ -352,14 +352,28 @@ internal class UpstreamSupervisor(
             now - lastProbeAt >= UpstreamPolicy.PROBE_INTERVAL_MS
         ) {
             lastProbeAt = now
-            if (host.probeChain()) {
+            val probeStartedAt = System.currentTimeMillis()
+            val ok = host.probeChain()
+            val probeMs = System.currentTimeMillis() - probeStartedAt
+            // Both outcomes are recorded, with how long it took: a 15s timeout and a 40ms
+            // refusal look identical in a boolean, and they mean opposite things.
+            Forensics.detail("probe", "entry probe ${if (ok) "ok" else "FAILED"} in ${probeMs}ms " +
+                "(failures=$probeFailures/${UpstreamPolicy.PROBE_FAILURES_TO_RESTART})")
+            if (ok) {
                 probeFailures = 0
             } else {
+                Forensics.reasons.bump("probe_failed")
                 probeFailures++
                 host.log("tunnel liveness probe failed ($probeFailures/${UpstreamPolicy.PROBE_FAILURES_TO_RESTART})")
                 if (probeFailures >= UpstreamPolicy.PROBE_FAILURES_TO_RESTART) {
                     probeFailures = 0
                     stalledReason = "tunnel idle and not carrying traffic (${UpstreamPolicy.PROBE_FAILURES_TO_RESTART} probes)"
+                    Forensics.reasons.bump("restart_probe")
+                    Forensics.event(
+                        "supervisor",
+                        "restarting the chain: ${UpstreamPolicy.PROBE_FAILURES_TO_RESTART} probes failed on an " +
+                            "IDLE chain (silent for ${now - lastTrafficAt}ms). Every open session ends with it.",
+                    )
                     onFailed(now, stalledReason!!)
                     return
                 }

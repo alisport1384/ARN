@@ -182,7 +182,14 @@ class TcpRelayEngine(
                         (underPressure && idleFor >= TCP_PRESSURE_IDLE_MS)
                     if (reap) {
                         reaperTunOutputStream?.let { sendRst(key, session, it) }
-                        closeSession(key)
+                        closeSession(
+                            key,
+                            when {
+                                session.socket.isClosed -> "socket_closed"
+                                idleFor >= TCP_IDLE_TIMEOUT_MS -> "reaped_idle"
+                                else -> "reaped_pressure"
+                            },
+                        )
                     }
                 }
             }
@@ -219,7 +226,7 @@ class TcpRelayEngine(
         val existing = sessions[key]
 
         if (flags and TcpFlag.RST != 0) {
-            closeSession(key)
+            closeSession(key, "client_rst")
             return
         }
 
@@ -412,7 +419,7 @@ class TcpRelayEngine(
             // Queue is full, meaning runSocketWriter's actual write() has been stuck for
             // TCP_WRITE_QUEUE_CAPACITY chunks already - treat that exactly like a hard write
             // failure (below) rather than blocking here waiting for room to free up.
-            closeSession(key)
+            closeSession(key, "client_write_stalled")
         }
     }
 
@@ -441,7 +448,7 @@ class TcpRelayEngine(
         } catch (_: Exception) {
             // Real write failure (socket dead/reset) - tear the session down like before.
         } finally {
-            closeSession(key)
+            closeSession(key, "upstream_done")
         }
     }
 
@@ -524,7 +531,7 @@ class TcpRelayEngine(
         } catch (_: Exception) {
             // Socket closed or errored; tear down the session
         } finally {
-            closeSession(key)
+            closeSession(key, "upstream_closed")
         }
     }
 
@@ -624,7 +631,13 @@ class TcpRelayEngine(
         return true
     }
 
-    private fun closeSession(key: SessionKey) {
+    private fun closeSession(key: SessionKey, reason: String = "unspecified") {
+        // THE one line that answers "who ended this session". The JVM relay path has no hev
+        // log to fall back on, so its own bookkeeping has to say it: a session closed by us
+        // (idle reaper / LRU eviction / network loss / engine switch) is a completely different
+        // bug from one the client or the server closed.
+        Forensics.reasons.bump("tcp_close_$reason")
+        Forensics.detail("tcp", "close reason=$reason")
         socketJobs.remove(key)?.cancel()
         writerJobs.remove(key)?.cancel()
         sessions.remove(key)?.let {
@@ -700,7 +713,7 @@ class TcpRelayEngine(
         val key = oldest.key
         val session = oldest.value
         sendRst(key, session, tunOutputStream)
-        closeSession(key)
+        closeSession(key, "evicted_lru")
     }
 
     /**
@@ -717,7 +730,7 @@ class TcpRelayEngine(
         sessions.entries.toList().forEach { (key, session) ->
             if (session.network != deadNetwork) return@forEach
             sendRst(key, session, tunOutputStream)
-            closeSession(key)
+            closeSession(key, "network_lost")
         }
     }
 

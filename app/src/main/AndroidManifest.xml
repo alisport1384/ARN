@@ -67,6 +67,19 @@
             </intent-filter>
         </service>
 
+        <!-- Hands the diagnostic report to the app the user picks in the share sheet.
+             Only cache/logs is exposed (see res/xml/file_paths.xml); nothing else in the app's
+             storage is reachable through it. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
     </application>
 
 

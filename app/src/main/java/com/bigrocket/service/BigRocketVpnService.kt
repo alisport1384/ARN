@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import com.bigrocket.egress.PathBond
 import com.bigrocket.egress.StaticProxyRuntime
 import com.bigrocket.egress.StaticProxyStore
@@ -113,6 +114,8 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         private const val ALERT_CHANNEL_ID = "bigrocket_alert_channel"
         private const val ALERT_NOTIFICATION_ID = 1002
         private const val WEIGHT_UPDATE_INTERVAL_MS = 1000L
+        /** Power/doze state is logged once a minute: frequent enough to bracket a drop. */
+        private const val POWER_SNAPSHOT_MS = 60_000L
         // Deliberately much slower than WEIGHT_UPDATE_INTERVAL_MS - each cycle opens
         // LatencyTester.testLossRate()'s probeCount (default 8) sockets per path; doing that
         // every 1s like the latency probe would be real, continuous socket/battery/data cost
@@ -253,6 +256,8 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         }
 
         override suspend fun restartChain(reason: String) {
+            Forensics.reasons.bump("chain_restart")
+            Forensics.event("supervisor", "chain rebuild requested: $reason (all sessions end) state=${forensicsStateSnapshot()}")
             runControlOp("supervisor-restart") {
                 AppLogger.log("VpnService", "supervisor restarting the upstream chain: $reason")
                 // Whole chain, not one stage: the stages dial through each other, so a
@@ -311,6 +316,22 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         super.onCreate()
         AppLogger.init(this)
         AppLogger.log("VpnService", "onCreate() pid=${Process.myPid()}")
+        // Attach the always-on forensics recorder and give it a snapshot provider: when the stall
+        // detector opens an episode, this is the state that gets frozen into the log - a drop
+        // without the surrounding state is the thing that made the last two rounds guesswork.
+        Forensics.attach(this)
+        Forensics.setDetailEnabled(AppLogger.isEnabled())
+        Forensics.stateProvider = { forensicsStateSnapshot() }
+        // Tell the user, at the moment it happens, that the drop was captured - otherwise the
+        // evidence is on the device and nobody knows to send it.
+        Forensics.onStall = { silentFor ->
+            postAlert(
+                "قطع اتصال ثبت شد",
+                "تونل $silentFor هیچ بایتی جابه‌جا نکرد. گزارش عیب‌یابی ذخیره شد: " +
+                    "منو ← «ارسال گزارش عیب‌یابی…»",
+            )
+        }
+        Forensics.event("boot", "service created, uptime base reset; power=${powerSnapshot()}")
         // Static-IP proxy: re-read from encrypted storage on every Service creation, so a
         // service started by the system (START_STICKY / boot) applies the user's saved egress
         // even when no Activity has run in this process. Egress points read
@@ -541,9 +562,26 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         // listener may simply not exist yet, and restarting onto a dead port would trade a
         // working tunnel for a broken one. The move is picked up on the next ready tick
         // (hevSocksPort != activeHevSocksPort still holds then).
-        if (wantHev == usingHevEngine &&
+        val sameEngine = wantHev == usingHevEngine &&
             (!usingHevEngine || hevSocksPort == activeHevSocksPort || !chainReady)
-        ) {
+        // The decision itself is evidence: "the engine was swapped" explains every session that
+        // died in that second, and until now it was only visible in the opt-in log.
+        if (!sameEngine) {
+            Forensics.reasons.bump("engine_switch")
+            Forensics.event(
+                "engine",
+                "switch: wantHev=$wantHev usingHev=$usingHevEngine ready=$chainReady mode=$chainMode " +
+                    "entry=$hevSocksPort activeEntry=$activeHevSocksPort",
+            )
+        } else if (usingHevEngine && hevSocksPort != activeHevSocksPort) {
+            // Sticky hold: the entry moved but the chain is not ready yet, so hev keeps the TUN
+            // and dials its old target for a moment. Worth a line - it is a deliberate trade.
+            Forensics.detail(
+                "engine",
+                "entry move deferred: entry=$hevSocksPort activeEntry=$activeHevSocksPort ready=$chainReady",
+            )
+        }
+        if (sameEngine) {
             // Same engine as before: for the JVM router this still needs the mode flag
             // applied (chain mode when ready but hev unavailable, e.g. native bridge failed
             // to load - see TProxyService.available - falls back to JVM-relayed chaining
@@ -561,13 +599,30 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                 // connected): hev reads its SOCKS target once at start, so it must be
                 // restarted against the new local listener.
                 DiagnosticsLog.i("tunnel", "Restarting hev-socks5-tunnel for new chain SOCKS port $hevSocksPort")
+                Forensics.event("engine", "hev restarting for the new entry port $hevSocksPort (old $activeHevSocksPort)")
                 HevTunnel.stop()
                 usingHevEngine = false
             }
             DiagnosticsLog.i("tunnel", "Switching TUN engine: JVM router -> native hev-socks5-tunnel")
             packetRouter?.stop()
             packetRouter = null
-            val configPath = HevConfig.write(applicationContext, HEV_MTU, hevSocksPort)
+            // Arm hev's own log BEFORE writing the config: the tailer rotates the previous
+            // run out of the way and proves the path writable. If it is not writable we pass
+            // null and hev starts without logging - a diagnostics feature must never be the
+            // reason a tunnel refuses to start (hev treats logger-init failure as fatal).
+            val hevLogWritable = HevLogTail.prepare(applicationContext.filesDir)
+            val configPath = HevConfig.write(
+                applicationContext,
+                HEV_MTU,
+                hevSocksPort,
+                logFile = if (hevLogWritable) HevLogTail.fileFor(applicationContext.filesDir).absolutePath else null,
+                logLevel = if (Forensics.isDetailEnabled()) "debug" else HevConfig.DEFAULT_LOG_LEVEL,
+            )
+            Forensics.event(
+                "engine",
+                "hev start: entry=$hevSocksPort mtu=$HEV_MTU nativeLog=$hevLogWritable " +
+                    "detail=${Forensics.isDetailEnabled()} mode=$chainMode ready=$chainReady",
+            )
             try {
                 HevTunnel.start(configPath, iface.fd)
                 lastHevTotalBytes = 0L
@@ -585,6 +640,7 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             }
         } else {
             DiagnosticsLog.i("tunnel", "Switching TUN engine: native hev-socks5-tunnel -> JVM router")
+            Forensics.event("engine", "hev stopping (switching to the JVM router) - all sessions end here")
             HevTunnel.stop()
             usingHevEngine = false
             packetRouter = TunPacketRouter(iface, this, path3Router).also {
@@ -1155,6 +1211,9 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     // where it's used.
     @Volatile private var lastHevTotalBytes = 0L
 
+    /** Throttle for the once-a-minute power/doze snapshot in the weight loop. */
+    @Volatile private var lastPowerSnapshotAt = 0L
+
     /**
      * Keeps [DynamicWeightCalculator] and the rest of the data plane in step with the
      * "verified static proxy is the endpoint" state, and surfaces the live split.
@@ -1196,6 +1255,26 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                         lastHevTotalBytes = total
                         if (delta > 0) TrafficStats.recordBytes(delta.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
                     }
+                }
+
+                // ---- forensics tick (1 Hz, all of it O(1)) ----
+                // 1) Drain hev's own native log: `io timeout` there is proof that the data plane
+                //    closed a session, which nothing on the Java side can tell us.
+                HevLogTail.poll()
+                // 2) Ask the only question that actually distinguishes "down" from "busy": did
+                //    real bytes move since the last tick? Cheap, and it cannot be fooled by a
+                //    congested link the way a synthetic probe can.
+                Forensics.sample(
+                    consumed = TrafficStats.snapshotBytes(),
+                    tunnelUp = isRunning && (usingHevEngine || packetRouter != null),
+                )
+                // 3) Power/doze state, once a minute. A drop that lines up with doze, battery
+                //    saver or the screen going off is a completely different bug from a drop in
+                //    the open, and without this line the two are indistinguishable afterwards.
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastPowerSnapshotAt >= POWER_SNAPSHOT_MS) {
+                    lastPowerSnapshotAt = nowMs
+                    Forensics.detail("power", powerSnapshot())
                 }
 
                 val wifi = wifiNetwork
@@ -1246,6 +1325,17 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                 val previousCellularOk = previousCellularState != PathHealthState.DISCONNECTED
                 val wifiOk = wifiState != PathHealthState.DISCONNECTED
                 val cellularOk = cellularState != PathHealthState.DISCONNECTED
+
+                if (previousWifiOk != wifiOk || previousCellularOk != cellularOk) {
+                    // Path transitions are the other half of "why did it drop": a radio that
+                    // went away underneath a live session explains it completely, and unlike a
+                    // probe result this cannot be confused with congestion.
+                    Forensics.event(
+                        "path",
+                        "wifi $previousWifiState->$wifiState (latency=${wifiLatency}ms) " +
+                            "cellular $previousCellularState->$cellularState (latency=${cellularLatency}ms)",
+                    )
+                }
 
                 // Only evict pinned sessions after the keep-alive hysteresis confirms a real
                 // soft failure. A single missed probe never moves sessions or changes UI state.
@@ -1529,8 +1619,50 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         }
     }
 
+    /**
+     * One line of everything we know, frozen into the log when the stall detector opens an
+     * episode. Deliberately one line (`k=v` pairs): it survives log truncation, it is greppable,
+     * and it cannot grow into its own storage problem.
+     */
+    private fun forensicsStateSnapshot(): String {
+        val (mode, ready) = currentChainState()
+        val hevTraffic = if (usingHevEngine) HevTunnel.traffic() else null
+        val entry = when (mode) {
+            UpstreamMode.XRAY -> if (AetherEntry.xrayPsiphonLive) AetherEntry.xrayPsiphonPort else EmbeddedXrayRuntime.SOCKS_PORT
+            UpstreamMode.AETHER -> AetherEntry.tcpPort
+            UpstreamMode.NONE -> -1
+        }
+        return buildString {
+            append("mode=$mode ready=$ready engine=")
+            append(if (usingHevEngine) "hev" else "jvm")
+            append(" entry=$entry activeEntry=$activeHevSocksPort")
+            append(" hevUp=${HevTunnel.isAlive()}")
+            append(" xray=${EmbeddedXrayRuntime.status().phase}")
+            append(" aether=${EmbeddedAetherRuntime.status().phase}")
+            append(" carried=${TrafficStats.snapshotBytes()}")
+            if (hevTraffic != null) append(" hevRx=${hevTraffic.downloadBytes} hevTx=${hevTraffic.uploadBytes}")
+            append(" hevLogLines=${HevLogTail.totalLineCount()}")
+            append(" wifi=${wifiHealth.state} cell=${cellularHealth.state}")
+            append(" power=${powerSnapshot()}")
+        }
+    }
+
+    /**
+     * Screen / doze / battery-saver state. This is the difference between "the radio or the
+     * carrier dropped an idle flow" and "Android put us to sleep and nothing woke us up" - and
+     * it is exactly the context that was missing from every previous field report.
+     */
+    private fun powerSnapshot(): String {
+        val power = getSystemService(PowerManager::class.java)
+        val interactive = power?.isInteractive ?: true
+        val doze = power?.isDeviceIdleMode ?: false
+        val saver = power?.isPowerSaveMode ?: false
+        return "interactive=$interactive doze=$doze saver=$saver wakelock=${wakeLock?.isHeld == true}"
+    }
+
     private fun teardownVpn() {
         AppLogger.log("VpnService", "teardownVpn()")
+        Forensics.event("lifecycle", "teardownVpn() - tunnel going down deliberately")
         isRunning = false
 
         // First, so it cannot restart an engine the lines below are about to stop.
@@ -1629,7 +1761,22 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
      * already revoked the tunnel, leaving things out of sync until the process restarts.
      */
     override fun onRevoke() {
+        Forensics.event("lifecycle", "onRevoke(): the SYSTEM revoked the VPN, not the user")
         serviceScope.launch { runControlOp("stop-onRevoke") { stopVpn() } }
         super.onRevoke()
+    }
+
+    /**
+     * Memory pressure is a real cause of mid-session drops and used to be invisible: the process
+     * is killed (or an engine is reclaimed) and the user sees "the connection dropped".
+     */
+    override fun onTrimMemory(level: Int) {
+        Forensics.event("lifecycle", "onTrimMemory(level=$level) power=${powerSnapshot()} state=${forensicsStateSnapshot()}")
+        super.onTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        Forensics.event("lifecycle", "onLowMemory() - process may be reclaimed next")
+        super.onLowMemory()
     }
 }

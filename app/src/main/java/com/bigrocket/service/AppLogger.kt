@@ -19,6 +19,11 @@ object AppLogger {
     private const val MAX_MEMORY_LINES = 5_000
     private const val MAX_FILE_BYTES = 2 * 1024 * 1024 // 2MB
     private const val LOG_FILE_NAME = "bigrocket_log.txt"
+    private const val FORENSICS_HEADER =
+        "== BigRocket forensics export ==\n" +
+            "Structural events (engine switches, chain rebuilds, session close reasons, network/\n" +
+            "power transitions, stall episodes) are recorded ALWAYS; the detailed section at the\n" +
+            "bottom exists only when the log switch was on. Read the summary first.\n\n"
 
     private val timestampFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val memoryBuffer = ArrayDeque<String>()
@@ -68,6 +73,10 @@ object AppLogger {
         init(context)
         LogSettingsStore.setEnabled(context, value)
         enabled = value
+        // The forensics recorder runs either way; this switch decides how much detail it keeps
+        // (per-session targets, probe latencies, hev's debug-level session lifecycle).
+        Forensics.attach(context)
+        Forensics.setDetailEnabled(value)
         // Always record the on/off transition itself - useful context for whoever reads the
         // exported log later, and confirms the toggle actually took effect.
         log("Logging", if (value) "logging enabled ($buildStamp)" else "logging disabled")
@@ -134,9 +143,22 @@ object AppLogger {
             synchronized(memoryBuffer) { memoryBuffer.joinToString("\n") }
         }
         val tunnelLog = runCatching { studio.cluvex.aether.core.DiagnosticsLog.exportText() }.getOrDefault("")
+        // ORDER MATTERS: the summary first (it is the answer), then the native evidence the
+        // summary is derived from, then our own timeline, then the detailed app log. Whoever
+        // reads this file - us, or the user pasting it into a chat - should be able to stop
+        // after the first section and still know what happened.
+        val forensics = runCatching { Forensics.exportText() }.getOrDefault("")
+        val hevNative = runCatching { HevLogTail.exportText() }.getOrDefault("")
         return buildString {
-            append("== BigRocket log ==\n")
+            append(FORENSICS_HEADER)
+            append(forensics)
+            if (hevNative.isNotBlank()) {
+                append('\n')
+                append(hevNative)
+            }
+            append("\n\n== [app] BigRocket detailed log ==\n")
             append("build: $buildStamp\n")
+            append("(present only while «ثبت لاگ» was enabled - this section is the opt-in detail)\n")
             append(ownLog)
             if (tunnelLog.isNotBlank()) {
                 append("\n\n== Aether/tunnel diagnostics ==\n")

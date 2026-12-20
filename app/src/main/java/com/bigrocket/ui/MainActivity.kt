@@ -64,6 +64,8 @@ import com.bigrocket.service.XrayConfigStore
 import com.bigrocket.service.DynamicWeightCalculator
 import com.bigrocket.service.NetworkPreferenceStore
 import com.bigrocket.service.AppLogger
+import com.bigrocket.service.Forensics
+import com.bigrocket.service.LogExporter
 import com.bigrocket.R
 import com.bigrocket.service.BigRocketVpnService
 import com.bigrocket.service.BondingMode
@@ -1359,6 +1361,37 @@ class MainActivity : AppCompatActivity() {
                 val timestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
                 saveLogLauncher.launch("bigrocket_log_$timestamp.txt")
+                true
+            }
+            R.id.action_share_log -> {
+                // One tap from "it dropped again" to a file the user can send. Written off the
+                // main thread: the export reads the log files and then hands the result to the
+                // share sheet.
+                lifecycleScope.launch {
+                    val file = withContext(Dispatchers.IO) {
+                        runCatching { LogExporter.writeReport(this@MainActivity) }.getOrNull()
+                    }
+                    if (file == null) {
+                        Toast.makeText(this@MainActivity, "ساخت گزارش ناموفق بود", Toast.LENGTH_LONG).show()
+                    } else {
+                        startActivity(LogExporter.shareIntent(this@MainActivity, file))
+                    }
+                }
+                true
+            }
+            R.id.action_clear_log -> {
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("پاک کردن لاگ‌ها")
+                    .setMessage(
+                        "همهٔ رویدادهای ثبت‌شده (شامل لاگ خود موتور تونل) پاک می‌شود. " +
+                            "اگر قصد ارسال گزارش دارید، اول آن را بفرستید.",
+                    )
+                    .setPositiveButton("پاک کن") { _, _ ->
+                        Forensics.clear()
+                        Toast.makeText(this, "لاگ‌ها پاک شد", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("انصراف", null)
+                    .show()
                 true
             }
             R.id.action_live_aggregation -> {

@@ -58,6 +58,27 @@ class HevConfigTest {
     }
 
     @Test
+    fun `the native log is configured so hev reports its own session deaths`() {
+        // Without a log-file hev writes nothing at all, and "hev closed this session" is then
+        // invisible from the app - which is exactly the gap this cycle is closing.
+        val withLog = HevConfig.buildYaml(mtu = 1400, socksPort = 1839, logFile = "/data/x/hev.log")
+        assertTrue(withLog, withLog.contains("log-file: '/data/x/hev.log'"))
+        assertEquals("info", withLog.lineSequence().map { it.trim() }
+            .first { it.startsWith("log-level:") }.substringAfter(':').trim())
+
+        // A caller that could not prove the path writable must leave it out entirely: hev treats
+        // a logger-init failure as fatal, so a broken log path would cost the whole tunnel.
+        val withoutLog = HevConfig.buildYaml(mtu = 1400, socksPort = 1839, logFile = null)
+        assertFalse(withoutLog.contains("log-file"))
+    }
+
+    @Test
+    fun `detail mode raises hev's own verbosity`() {
+        val debug = HevConfig.buildYaml(mtu = 1400, socksPort = 1839, logLevel = "debug")
+        assertTrue(debug, debug.contains("log-level: debug"))
+    }
+
+    @Test
     fun `the document stays parseable - no comments, no blank-line oddities`() {
         assertFalse("hev's own YAML reader is best kept with a comment-free document",
             yaml.contains("#"))

@@ -17,9 +17,15 @@ object HevConfig {
      * Xray's local SOCKS port instead so hev feeds whichever embedded engine
      * is the active entry point of the upstream chain.
      */
-    fun write(context: Context, mtu: Int, socksPort: Int = TunnelConfig.SOCKS_PORT): String {
+    fun write(
+        context: Context,
+        mtu: Int,
+        socksPort: Int = TunnelConfig.SOCKS_PORT,
+        logFile: String? = null,
+        logLevel: String = DEFAULT_LOG_LEVEL,
+    ): String {
         val file = File(context.filesDir, "hev-tunnel.yaml")
-        file.writeText(buildYaml(mtu, socksPort))
+        file.writeText(buildYaml(mtu, socksPort, logFile, logLevel))
         return file.absolutePath
     }
 
@@ -29,7 +35,20 @@ object HevConfig {
      * keys hev doesn't know is silently ignored at runtime - which is precisely how a
      * six-figure-millisecond idle timeout turned out to be hev's 300000 ms default.
      */
-    fun buildYaml(mtu: Int, socksPort: Int = TunnelConfig.SOCKS_PORT): String {
+    /**
+     * hev's `misc.log-info`/`info` default is `warn`, which records nothing about individual
+     * sessions. `info` is what makes the native side say `io timeout` when IT closes a session -
+     * the single most useful line for "why did my connection drop" - and costs two lines per
+     * TCP session. `debug` (used while the in-app log switch is on) adds session lifecycle.
+     */
+    const val DEFAULT_LOG_LEVEL = "info"
+
+    fun buildYaml(
+        mtu: Int,
+        socksPort: Int = TunnelConfig.SOCKS_PORT,
+        logFile: String? = null,
+        logLevel: String = DEFAULT_LOG_LEVEL,
+    ): String {
         // Deliberately NO comments in the emitted YAML: this file is parsed by hev's own
         // in-tree YAML reader, and a config it refuses to load means no packet engine at all
         // (the service falls back to the JVM router). Every value below is documented here,
@@ -76,8 +95,13 @@ object HevConfig {
             // chosen blind. When it is finite hev evicts the least recently active session to
             // accept a new one, i.e. a live stream is dropped to make room.
             "  max-session-count: 0",
-            "  log-level: warn",
-        )
+            // hev's logger is what proves who closed a session (see HevLogTail): with a path set
+            // it appends to that file itself. IMPORTANT: hev treats a logger-init failure as
+            // fatal (`if (res < 0) goto exit;` in hev-main.c), so the caller only passes a path
+            // it has already proven writable - a diagnostics feature must never be able to stop
+            // the tunnel from starting.
+            "  log-level: $logLevel",
+        ) + (logFile?.let { listOf("  log-file: '$it'") } ?: emptyList())
         return lines.joinToString("\n")
     }
 }
