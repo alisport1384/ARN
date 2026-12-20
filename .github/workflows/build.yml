@@ -250,7 +250,11 @@ jobs:
       - name: Download both unsigned APKs
         uses: actions/download-artifact@v8
         with:
-          pattern: BigRocket-*-unsigned
+          # upload-artifact@v7 with `archive: false` names the artifact after the FILE it was
+          # given, not after the `name:` input - the two arrive as
+          # BigRocket-<abi>-unsigned.apk. A pattern of "BigRocket-*-unsigned" matched nothing
+          # and the job died on `ls dist/` (run 50613987191); the suffix is part of the name.
+          pattern: BigRocket-*-unsigned.apk
           path: dist
           merge-multiple: true
 
