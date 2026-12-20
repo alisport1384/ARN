@@ -404,10 +404,15 @@ jobs:
           secret is configured). Uninstall any previous BigRocket before installing
           this one - Android refuses an update signed with a different key."
           fi
+          # A published release is IMMUTABLE. This used to `gh release upload --clobber`
+          # whenever the tag already existed, and because TAG is built from versionCode, every
+          # later commit that did not bump versionCode silently replaced the binaries under the
+          # same tag: the same download URL handed out different bytes (and different
+          # SHA256SUMS) while the release page still said the same thing. Anyone who had
+          # verified a checksum had no way to tell. Publishing is now a one-shot operation per
+          # versionCode - to ship a new build, bump versionCode, and the tag moves with it.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --draft=false || true
-            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --notes "$NOTES"
+            echo "::warning::release $TAG already exists and is left untouched; bump versionCode to publish this build"
           else
             gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
               --title "BigRocket ${VERSION} (${CODE})" \
