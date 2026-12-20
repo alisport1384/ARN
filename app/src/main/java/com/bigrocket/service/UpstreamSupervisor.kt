@@ -64,8 +64,30 @@ internal object UpstreamPolicy {
     /** A required stage idle this long while its predecessor is ready gets started. */
     const val CONVERGE_AFTER_MS = 4_000L
 
-    const val PROBE_INTERVAL_MS = 10_000L
-    const val PROBE_FAILURES_TO_RESTART = 3
+    /**
+     * How often the chain is probed while it is READY **and idle** - see
+     * [QUIET_BEFORE_PROBE_MS]. Probing is not free: every probe opens a fresh connection
+     * through the whole chain (a new WS/TLS handshake to the server on the Xray chains), so
+     * a 10s cadence was ~6 handshakes a minute forever, competing with the user's traffic on
+     * exactly the link that has to carry it.
+     */
+    const val PROBE_INTERVAL_MS = 20_000L
+
+    /**
+     * Real user bytes have to have been absent for this long before a synthetic probe is
+     * even sent.
+     *
+     * This is the rule that matters most for "the connection dies in the middle of
+     * something": a probe that times out while a download saturates the link is NOT evidence
+     * that the tunnel is dead, and acting on it tore down a perfectly healthy chain - killing
+     * every connection the user had open (v2rayNG, which has no probe at all, keeps working).
+     * Traffic moving through the chain is the strongest possible liveness proof, so while it
+     * moves the probe stays out of the way.
+     */
+    const val QUIET_BEFORE_PROBE_MS = 25_000L
+
+    /** Consecutive failed probes (on an idle chain) before the chain is rebuilt. */
+    const val PROBE_FAILURES_TO_RESTART = 4
 
     /** A chain this long continuously healthy forgives its earlier failures (backoff restarts). */
     const val STABLE_MS = 60_000L
@@ -172,6 +194,13 @@ internal class UpstreamSupervisor(
         /** End-to-end request through the chain's entry listener; true when it came back. */
         suspend fun probeChain(): Boolean
 
+        /**
+         * Monotonic count of bytes the data plane has carried so far (both directions,
+         * every engine). Only the DELTA between two ticks is used: any increase means the
+         * chain moved real user traffic, which outranks any synthetic probe.
+         */
+        fun carriedBytes(): Long
+
         fun showAlert(title: String, text: String)
         fun clearAlert()
         fun log(message: String)
@@ -189,6 +218,10 @@ internal class UpstreamSupervisor(
     private var idleSince = 0L
     private var probeFailures = 0
     @Volatile private var lastProbeAt = 0L
+    /** Value of [Host.carriedBytes] at the previous tick, to detect real traffic. */
+    private var lastCarriedBytes = 0L
+    /** When user traffic last moved through the chain; probing stays off while it is fresh. */
+    private var lastTrafficAt = 0L
     private var alertShown = false
 
     // Set when the chain still LOOKS ready (engine alive, listener open) but probes prove it
@@ -254,6 +287,8 @@ internal class UpstreamSupervisor(
         idleSince = 0L
         probeFailures = 0
         lastProbeAt = 0L
+        lastCarriedBytes = 0L
+        lastTrafficAt = 0L
     }
 
     internal suspend fun tick(now: Long) {
@@ -295,9 +330,27 @@ internal class UpstreamSupervisor(
         }
         if (now - readySince >= UpstreamPolicy.STABLE_MS) attempt = 0
 
+        // Real traffic through the chain is the strongest liveness proof there is, and it
+        // costs nothing to observe. While bytes are moving, the synthetic probe is skipped
+        // entirely: measuring a saturated link with yet another handshake is how a healthy
+        // chain used to get torn down in the middle of a download.
+        val carried = host.carriedBytes()
+        // The counter lives in a process-wide object that is zeroed when a new tunnel starts;
+        // a lower value than last tick therefore means "new baseline", not "negative traffic".
+        if (carried < lastCarriedBytes) lastCarriedBytes = 0L
+        if (carried > lastCarriedBytes) {
+            lastCarriedBytes = carried
+            lastTrafficAt = now
+            probeFailures = 0
+        }
+
         // Nothing to probe through when there is no network at all; the paths' own
         // handling reports that case, and a probe would only fail for the wrong reason.
-        if (host.hasUsablePath() && now - lastProbeAt >= UpstreamPolicy.PROBE_INTERVAL_MS) {
+        val quietFor = if (lastTrafficAt == 0L) UpstreamPolicy.QUIET_BEFORE_PROBE_MS else now - lastTrafficAt
+        if (host.hasUsablePath() &&
+            quietFor >= UpstreamPolicy.QUIET_BEFORE_PROBE_MS &&
+            now - lastProbeAt >= UpstreamPolicy.PROBE_INTERVAL_MS
+        ) {
             lastProbeAt = now
             if (host.probeChain()) {
                 probeFailures = 0
@@ -306,7 +359,7 @@ internal class UpstreamSupervisor(
                 host.log("tunnel liveness probe failed ($probeFailures/${UpstreamPolicy.PROBE_FAILURES_TO_RESTART})")
                 if (probeFailures >= UpstreamPolicy.PROBE_FAILURES_TO_RESTART) {
                     probeFailures = 0
-                    stalledReason = "tunnel stopped carrying traffic"
+                    stalledReason = "tunnel idle and not carrying traffic (${UpstreamPolicy.PROBE_FAILURES_TO_RESTART} probes)"
                     onFailed(now, stalledReason!!)
                     return
                 }

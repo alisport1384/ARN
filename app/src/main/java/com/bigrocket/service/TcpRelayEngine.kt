@@ -60,22 +60,36 @@ private const val WINDOW_WAIT_STEP_MS = 20L
 private const val WINDOW_WAIT_MAX_MS = 5000L
 
 // Defensive idle reaper: a well-behaved flow should always close via FIN/RST, but if any edge
-// case ever leaves a session dangling, this guarantees it can't leak forever. Kept fairly short
-// (not e.g. minutes) because each session holds a real OS socket/file-descriptor - a browsing
-// session can easily open 100-300+ distinct TCP connections within a couple of minutes (ads,
-// trackers, images, fonts, each on a different host), and a long idle window means almost none
-// of them get reclaimed during that time, eventually exhausting the process's file-descriptor
-// limit - which shows up as "some connections keep working, new ones just stop" exactly like
-// running low on a shared resource, not a real network problem.
+// case ever leaves a session dangling, this guarantees it can't leak forever.
+//
+// How long "idle" is allowed to be is the whole question, and 90s was the wrong answer: it is
+// shorter than the idle window of nearly every real application (SSH, WebSocket, long-poll,
+// a browser's keep-alive connection, a paused download, an IM client's push channel), so WE
+// closed connections that were perfectly healthy and sent the app an RST on top of it. That is
+// the "the connection dies by itself in the middle of what I was doing" report, and v2rayNG -
+// which leaves idle flows to the kernel - does not have it.
+//
+// The original fd-exhaustion worry is real but it belongs to PRESSURE, not to every session:
+// see TCP_PRESSURE_IDLE_MS, which still reclaims quiet sessions aggressively once the table is
+// actually under pressure from a browsing burst.
 private const val TCP_REAPER_INTERVAL_MS = 20_000L
-private const val TCP_IDLE_TIMEOUT_MS = 90_000L
+private const val TCP_IDLE_TIMEOUT_MS = 600_000L
+
+/**
+ * Once more than [MAX_CONCURRENT_TCP_SESSIONS] sessions are open, the reaper ALSO reclaims
+ * sessions that have been quiet for this long. This is what actually protects the process from
+ * running out of file descriptors during a burst of hundreds of short-lived connections,
+ * instead of punishing every long-lived (but quiet) connection in order to do it.
+ */
+private const val TCP_PRESSURE_IDLE_MS = 30_000L
 
 // Hard ceiling on concurrent sessions, independent of the idle timeout above - bounds worst-case
 // file-descriptor usage even under a sudden burst of many simultaneous new connections (e.g. a
 // speed-test's "finding optimal server" step opening dozens of probes at once). The least
 // recently active session is evicted to make room, mirroring standard LRU connection-tracking
-// behavior used by real proxies/NAT gateways.
-private const val MAX_CONCURRENT_TCP_SESSIONS = 200
+// behavior used by real proxies/NAT gateways. 200 was low enough for a normal browsing tab with
+// media to hit it and evict a live stream; Android's per-process fd limit is thousands.
+private const val MAX_CONCURRENT_TCP_SESSIONS = 600
 
 private class TcpSession(
     val socket: Socket,
@@ -160,8 +174,13 @@ class TcpRelayEngine(
             while (true) {
                 delay(TCP_REAPER_INTERVAL_MS)
                 val now = System.currentTimeMillis()
+                val underPressure = sessions.size >= MAX_CONCURRENT_TCP_SESSIONS
                 sessions.entries.toList().forEach { (key, session) ->
-                    if (session.socket.isClosed || now - session.lastActivityMs >= TCP_IDLE_TIMEOUT_MS) {
+                    val idleFor = now - session.lastActivityMs
+                    val reap = session.socket.isClosed ||
+                        idleFor >= TCP_IDLE_TIMEOUT_MS ||
+                        (underPressure && idleFor >= TCP_PRESSURE_IDLE_MS)
+                    if (reap) {
                         reaperTunOutputStream?.let { sendRst(key, session, it) }
                         closeSession(key)
                     }

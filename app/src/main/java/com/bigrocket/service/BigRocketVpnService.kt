@@ -263,6 +263,8 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             }
         }
 
+        override fun carriedBytes(): Long = TrafficStats.snapshotBytes()
+
         override suspend fun probeChain(): Boolean {
             // The listener the TUN traffic actually enters through (see currentChainState).
             val port = when (EmbeddedAetherRuntime.readUpstreamChoice(applicationContext)) {
@@ -504,7 +506,24 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     }
 
     private fun applyUpstreamModeLocked(chainReady: Boolean, chainMode: UpstreamMode) {
-        val wantHev = chainReady && chainMode != UpstreamMode.NONE && HevTunnel.isAvailable()
+        /*
+         * STICKY ONCE ATTACHED. `chainReady` is a claim from the embedded engines' own
+         * snapshots (READY vs STARTING/VERIFYING), and it dips for reasons that do not mean
+         * the data plane has stopped working: a stage re-verifying after its own internal
+         * retry, a health flag flapping, the supervisor rebuilding a stage. The old expression
+         * treated every dip as "hev must go", i.e. HevTunnel.stop() + a switch of the TUN fd
+         * to the JVM router - which destroys EVERY live TCP/UDP session the user has open, and
+         * does it again on the way back. That is the "the connection drops in the middle of
+         * what I was doing, while v2rayNG stays connected" report: v2rayNG, of course, never
+         * swaps its packet engine mid-session.
+         *
+         * Once hev owns the TUN for a real (non-NONE) chain, it keeps owning it. If the entry
+         * listener is momentarily not listening, new connections fail fast and apps retry -
+         * a handful of flows - instead of all of them dying at once.
+         */
+        val wantHev = HevTunnel.isAvailable() &&
+            chainMode != UpstreamMode.NONE &&
+            (chainReady || usingHevEngine)
         // hev forwards everything to exactly ONE local SOCKS target - the entry point
         // of the active chain: Xray's listener for both Xray chains, Aether's otherwise.
         //  For the Xray-outermost chains the hop sits IN FRONT of Xray: its listener is the
@@ -518,7 +537,13 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             chainMode == UpstreamMode.XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
             else -> AetherEntry.tcpPort
         }
-        if (wantHev == usingHevEngine && (!usingHevEngine || hevSocksPort == activeHevSocksPort)) {
+        // A port move is only worth acting on while the chain actually is ready: the entry
+        // listener may simply not exist yet, and restarting onto a dead port would trade a
+        // working tunnel for a broken one. The move is picked up on the next ready tick
+        // (hevSocksPort != activeHevSocksPort still holds then).
+        if (wantHev == usingHevEngine &&
+            (!usingHevEngine || hevSocksPort == activeHevSocksPort || !chainReady)
+        ) {
             // Same engine as before: for the JVM router this still needs the mode flag
             // applied (chain mode when ready but hev unavailable, e.g. native bridge failed
             // to load - see TProxyService.available - falls back to JVM-relayed chaining

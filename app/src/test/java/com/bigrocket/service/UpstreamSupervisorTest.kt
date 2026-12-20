@@ -45,6 +45,10 @@ class UpstreamSupervisorTest {
             }
         }
         override suspend fun probeChain(): Boolean { probes++; return probeResult }
+
+        /** Stand-in for real traffic: the tests move this to prove the probe stays out of the way. */
+        var carried = 0L
+        override fun carriedBytes(): Long = carried
         override fun showAlert(title: String, text: String) { alerts++ }
         override fun clearAlert() { clears++ }
         override fun log(message: String) { logs += message }
@@ -211,20 +215,22 @@ class UpstreamSupervisorTest {
     }
 
     @Test
-    fun `a stalled tunnel is restarted after three failed probes`() = runBlocking {
+    fun `an idle stalled tunnel is restarted after four failed probes`() = runBlocking {
         val host = FakeHost()
         host.stages[UpstreamPolicy.Stage.AETHER] = ready()
         host.probeResult = false
         val s = supervisor(host)
-        s.tick(t0)            // probe 1 fails
-        s.tick(t0 + 5_000)    // too soon for another probe
+        s.tick(t0)             // probe 1 fails
+        s.tick(t0 + 10_000)    // too soon for another probe (PROBE_INTERVAL_MS = 20s)
         assertEquals(1, host.probes)
-        s.tick(t0 + 10_000)   // probe 2 fails
+        s.tick(t0 + 20_000)    // probe 2 fails
+        assertEquals(2, host.probes)
         assertEquals(0, host.restarts)
-        s.tick(t0 + 20_000)   // probe 3 fails -> failure path, backoff 1
-        assertEquals(3, host.probes)
+        s.tick(t0 + 40_000)    // probe 3 fails
+        s.tick(t0 + 60_000)    // probe 4 fails -> failure path, backoff 1
+        assertEquals(4, host.probes)
         assertEquals(0, host.restarts)
-        s.tick(t0 + 22_000)   // chain still reports ready on paper; backoff elapsed
+        s.tick(t0 + 62_000)    // chain still reports ready on paper; backoff elapsed
         assertEquals(1, host.restarts)
         Unit
     }
@@ -236,12 +242,55 @@ class UpstreamSupervisorTest {
         val s = supervisor(host)
         host.probeResult = false
         s.tick(t0)
-        s.tick(t0 + 10_000)
-        host.probeResult = true
         s.tick(t0 + 20_000)
-        host.probeResult = false
-        s.tick(t0 + 30_000)
+        host.probeResult = true
         s.tick(t0 + 40_000)
+        host.probeResult = false
+        s.tick(t0 + 60_000)
+        s.tick(t0 + 80_000)
+        assertEquals(0, host.restarts)
+        Unit
+    }
+
+    /**
+     * The regression this whole change exists for: a saturated link makes the synthetic probe
+     * time out, and the old supervisor turned that into a full chain restart - which killed
+     * every connection the user had open, in the middle of a download. Real traffic through the
+     * chain outranks the probe, so while bytes move no probe is even attempted.
+     */
+    @Test
+    fun `traffic through the chain suppresses the probe entirely`() = runBlocking {
+        val host = FakeHost()
+        host.stages[UpstreamPolicy.Stage.AETHER] = ready()
+        host.probeResult = false   // every probe WOULD fail if one were sent
+        val s = supervisor(host)
+        var t = t0
+        repeat(120) { i ->
+            host.carried = 1_000_000L * (i + 1)   // user data keeps flowing every tick
+            s.tick(t)
+            t += 1_000
+        }
+        assertEquals("no probe may compete with real traffic", 0, host.probes)
+        assertEquals(0, host.restarts)
+        Unit
+    }
+
+    @Test
+    fun `a short gap in traffic is not enough to start probing`() = runBlocking {
+        val host = FakeHost()
+        host.stages[UpstreamPolicy.Stage.AETHER] = ready()
+        host.probeResult = false
+        val s = supervisor(host)
+        host.carried = 5_000
+        s.tick(t0)                       // traffic seen -> quiet window starts here
+        var t = t0 + 1_000
+        repeat(20) {                      // 20s of quiet, still under QUIET_BEFORE_PROBE_MS
+            s.tick(t)
+            t += 1_000
+        }
+        assertEquals(0, host.probes)
+        host.carried = 9_000              // traffic resumes
+        s.tick(t)
         assertEquals(0, host.restarts)
         Unit
     }

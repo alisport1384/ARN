@@ -37,6 +37,13 @@ object TrafficStats {
         return (bytesPerSecond * 8.0) / 1_000_000.0
     }
 
+    /**
+     * Monotonic byte counter (both directions, every engine that records here). The
+     * supervisor compares two snapshots to decide whether the chain is actually carrying the
+     * user's traffic right now - a stronger liveness signal than any synthetic probe.
+     */
+    fun snapshotBytes(): Long = totalBytes.get()
+
     fun reset() {
         totalBytes.set(0)
         lastSampleBytes = 0

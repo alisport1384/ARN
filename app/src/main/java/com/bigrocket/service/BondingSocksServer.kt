@@ -70,9 +70,12 @@ class BondingSocksServer(
         // stream. The user-visible result was "the tunnel drops by itself and only a manual
         // reconnect brings it back", which is precisely the Direct+Xray complaint this fixes
         // (docs/DirectXray-Stability-fa.md). A proven direction gets idle time instead of
-        // handshake time; 300s matches the connIdle that XrayConfigBuilder pins on the core,
-        // so the two layers agree instead of fighting each other.
-        private const val RELAY_IDLE_TIMEOUT_MS = 300_000
+        // handshake time. 900s is deliberately LOOSER than the connIdle that XrayConfigBuilder
+        // pins on the core (300s): the innermost layer has to be the one that decides an idle
+        // flow is over. When this was equal to the core's value, the transport hop could cut a
+        // connection a moment before the core closed it cleanly, turning a normal idle expiry
+        // into a reset in the middle of an otherwise healthy session.
+        private const val RELAY_IDLE_TIMEOUT_MS = 900_000
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val UDP_RECEIVE_TIMEOUT_MS = 1000
     }

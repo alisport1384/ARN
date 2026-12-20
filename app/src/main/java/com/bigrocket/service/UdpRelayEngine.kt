@@ -21,7 +21,7 @@ private const val UDP_IDLE_TIMEOUT_MS = 30_000L
 
 // Same reasoning as TcpRelayEngine's cap: bounds worst-case file-descriptor usage under a
 // sudden burst of new sessions, independent of the idle timeout above.
-private const val MAX_CONCURRENT_UDP_SESSIONS = 200
+private const val MAX_CONCURRENT_UDP_SESSIONS = 400
 
 /**
  * One UDP flow's outbound transport.
