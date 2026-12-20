@@ -95,6 +95,6 @@ class ForensicsTest {
         assertTrue(text.contains("why this report exists"))
         assertTrue(text.contains("structured timeline"))
         assertTrue(text.contains("service created"))
-        assertTrue(text.contains("[hev-native]"), "the reading guide must explain the native section")
+        assertTrue("the reading guide must explain the native section", text.contains("[hev-native]"))
     }
 }
