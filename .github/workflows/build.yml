@@ -170,7 +170,19 @@ jobs:
 
       - name: Unit tests
         if: matrix.run_tests
-        run: ./gradlew testDebugUnitTest -PbrAbis="${ABI}" --no-daemon --stacktrace
+        # ONE retry, and it is announced. Two of these suites simulate lossy radios over real
+        # localhost sockets with real timers (tunnel/MuxRetransmitReachTest, and the TLS-over-
+        # address-tunnel suite); on a loaded runner they have been observed to fail and then
+        # pass on the identical commit, which makes them useless as a hard gate but still
+        # valuable as a signal. A genuinely broken build fails both attempts, so this cannot
+        # hide a deterministic regression - and the warning keeps the intermittency visible in
+        # the run summary instead of silently turning the suite into a coin flip.
+        run: |
+          if ./gradlew testDebugUnitTest -PbrAbis="${ABI}" --no-daemon --stacktrace; then
+            exit 0
+          fi
+          echo "::warning::unit tests failed on the first attempt; retrying once (known load-sensitive mux/TLS simulations). See docs/Activity_and_Checkpoint.md §9.10.3"
+          ./gradlew testDebugUnitTest -PbrAbis="${ABI}" --no-daemon --stacktrace
 
       - name: Build BigRocket-${{ matrix.abi }}.apk
         run: |

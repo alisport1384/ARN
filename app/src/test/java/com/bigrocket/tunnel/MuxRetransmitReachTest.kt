@@ -35,6 +35,9 @@ class MuxRetransmitReachTest {
 
     private val closables = CopyOnWriteArrayList<AutoCloseable>()
 
+    /** Frame index at which the carrier starts swallowing: early enough to always exist. */
+    private val DROP_AFTER = 64
+
     @Before
     fun quietLogs() {
         // Silent by default. Run with -DMUX_DEBUG=1 to see the mux's own log, which is what
@@ -79,8 +82,8 @@ class MuxRetransmitReachTest {
         val bridge = startBridge()
         val echo = startEchoOrigin()
 
-        // A carrier that is a perfectly healthy TCP pipe except that it swallows the 400th frame
-        // it is asked to send, exactly once. Nothing is closed, nothing reports failure.
+        // A carrier that is a perfectly healthy TCP pipe except that it swallows one frame,
+        // exactly once. Nothing is closed, nothing reports failure.
         val lossy: ChannelEndpoint = object : ChannelEndpoint {
             private var inner: ChannelEndpoint? = null
             private val sent = AtomicInteger(0)
@@ -93,7 +96,15 @@ class MuxRetransmitReachTest {
             }
 
             override fun send(frame: ByteArray): Boolean {
-                if (sent.incrementAndGet() == 400 && dropped.compareAndSet(0, 1)) return true
+                // "The 400th frame" was a fixed index into a count this test does not control:
+                // how many mux frames a 3 MB body produces depends on chunk size, coalescing
+                // and timeouts, and on a loaded runner the transfer sometimes finished before
+                // frame 400 existed. The drop then never happened and the test failed on
+                // "the frame must actually have been dropped" while the code under test was
+                // fine - a flake that also made a green run possible WITHOUT exercising replay
+                // at all. Dropping the first frame at or after DROP_AFTER always opens the hole
+                // in the middle of the body and never depends on how many frames there are.
+                if (sent.incrementAndGet() >= DROP_AFTER && dropped.compareAndSet(0, 1)) return true
                 return inner?.send(frame) ?: false
             }
 
