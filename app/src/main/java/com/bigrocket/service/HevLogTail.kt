@@ -164,7 +164,7 @@ object HevLogTail {
 
     fun exportText(includePrevious: Boolean = true): String = buildString {
         appendLine("== [hev-native] hev-socks5-tunnel's own log ==")
-        appendLine("lines parsed: $totalLineCount, kept: ${lineCount()}, counters: " +
+        appendLine("lines parsed: ${totalLineCount()}, kept: ${lineCount()}, counters: " +
             (countersSnapshot().joinToString(", ") { "${it.first}=${it.second}" }.ifEmpty { "none" }))
         if (lastPolledAt != 0L) {
             appendLine("last poll: ${(System.currentTimeMillis() - lastPolledAt) / 1000}s ago " +
