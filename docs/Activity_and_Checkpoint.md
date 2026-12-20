@@ -283,3 +283,83 @@ BigRocket-armeabi-v7a.apk             45,616,235 bytes   (امضاشده)
 **تنها نکتهٔ باقی‌مانده (اختیاری، عمداً انجام نشد):** آرتیفکت‌های `*-unsigned.apk` هم در صفحهٔ
 Actions می‌مانند (خروجی خام دو job بیلد). حذف خودکارشان نیاز به مجوز `actions: write` برای
 `GITHUB_TOKEN` دارد؛ چون امضا/انتشار به آن‌ها وابسته نیست، فقط نویز بصری است، نه نقص.
+
+---
+
+## ۹.۹ چرخهٔ سوم — «اتصال وسط ارتباط قطع می‌شود» (تک‌مسیره)
+
+### درخواست کاربر (عیناً)
+
+> «همچنان اتصال تک مسیر وسط ارتباط، قطع میشه / ولی v2rayng اتصالش برقراره.»
+
+### چک‌پوینت گام‌به‌گام
+
+| # | کار | تصمیم / دلیل |
+|---|---|---|
+| ۱ | بازخوانی `HevConfig.kt` | کلید `misc.read-write-timeout: 60000` پیدا شد؛ مقایسه با README خود هیو ⇒ این کلید **وجود ندارد** (`tcp-read-write-timeout` / `udp-read-write-timeout` درست است، پیش‌فرض TCP = ۳۰۰ ثانیه) |
+| ۲ | بازخوانی `UpstreamSupervisor.kt` + `probeChain/restartChain` | probe هر ۱۰ ثانیه، ۳ شکست ⇒ `stop()` هر دو موتور ⇒ کشتن همهٔ جلسات. رد شد که v2rayNG چنین کاری بکند (probe دوره‌ای ندارد) |
+| ۳ | بازخوانی `applyUpstreamModeLocked` | `wantHev = chainReady && …` ⇒ هر لرزش در آماده‌بودن، هیو را کنار می‌گذاشت و fd تونل را به روتر JVM می‌داد (نابودی کل جلسات، دو بار: رفت و برگشت) |
+| ۴ | بررسی `TrafficStats` / `HevTunnel.traffic()` | تأیید شد که در حالت هیو شمارنده‌های هیو هر ۱ ثانیه (`WEIGHT_UPDATE_INTERVAL_MS`) به `TrafficStats` ریخته می‌شوند ⇒ سیگنال «ترافیک واقعی» در همین مسیر زنده است |
+| ۵ | اصلاح `HevConfig` | `buildYaml()` جدا شد (تست‌پذیر، بدون `Context`)، کلیدهای واقعی، `tcp-read-write-timeout: 900000`، `udp-read-write-timeout: 120000`، `max-session-count: 0`، `task-stack-size: 86016`، `connect-timeout: 10000`؛ **بدون کامنت داخل YAML** |
+| ۶ | اصلاح `UpstreamSupervisor` | `QUIET_BEFORE_PROBE_MS = 25_000`، `PROBE_INTERVAL_MS 10s→20s`، `PROBE_FAILURES_TO_RESTART 3→4`، `Host.carriedBytes()` جدید، صفر شدن شمارنده با هر بایت واقعی، تحمل ریست شمارنده |
+| ۷ | اصلاح `BigRocketVpnService` | هیو **sticky** شد؛ جابه‌جایی پورت ورودی فقط در حالت ready |
+| ۸ | اصلاح مسیر JVM | `TCP_IDLE 90s→600s` + آستانهٔ فشاری ۳۰ ثانیه، سقف TCP 200→600، سقف UDP 200→400، `RELAY_IDLE` باندل 300s→900s |
+| ۹ | تست‌ها | `HevConfigTest` جدید (۵ تست: کلیدها، نبودِ کلید قدیمی، پارس‌پذیری) + دو تست جدید سوپروایزر (ترافیک probe را کاملاً متوقف می‌کند؛ ۲۰ ثانیه سکوت کافی نیست) + به‌روزرسانی سه تستی که به فاصلهٔ ۱۰ ثانیه وابسته بودند |
+| ۱۰ | اجرای محلی تست | **انجام نشد** — سندباکس این نوبت SDK/JDK محلی (`/var/tmp/br`) را از دست داده بود و بازسازی‌اش چند صد مگابایت دانلود می‌خواست؛ به‌جایش CI (که همان `:app:testDebugUnitTest` را اجرا می‌کند) مرجع تأیید است. این محدودیت صریحاً ثبت می‌شود |
+| ۱۱ | کامیت + پوش | `9811720` روی `main` |
+| ۱۲ | پایش Actions | ران `50622794486` |
+
+### فایل‌های تغییرکرده
+
+| فایل | تغییر |
+|---|---|
+| `app/src/main/java/studio/cluvex/aether/core/HevConfig.kt` | `buildYaml()` + کلیدهای واقعی `misc` |
+| `app/src/main/java/com/bigrocket/service/UpstreamSupervisor.kt` | probe آگاه از ترافیک، آستانه‌های جدید، `Host.carriedBytes()` |
+| `app/src/main/java/com/bigrocket/service/BigRocketVpnService.kt` | `carriedBytes()` + هیو sticky + پورت فقط در ready |
+| `app/src/main/java/com/bigrocket/service/TrafficStats.kt` | `snapshotBytes()` |
+| `app/src/main/java/com/bigrocket/service/TcpRelayEngine.kt` | بی‌کاری ۹۰s→۶۰۰s + آستانهٔ فشاری + سقف ۶۰۰ |
+| `app/src/main/java/com/bigrocket/service/UdpRelayEngine.kt` | سقف ۲۰۰→۴۰۰ |
+| `app/src/main/java/com/bigrocket/service/BondingSocksServer.kt` | `RELAY_IDLE_TIMEOUT_MS` 300s→900s |
+| `app/src/test/java/com/bigrocket/service/UpstreamSupervisorTest.kt` | ۳ تست به‌روزشده + ۲ تست جدید |
+| `app/src/test/java/studio/cluvex/aether/core/HevConfigTest.kt` | جدید — ۵ تست |
+| `docs/DirectXray-Stability-fa.md` | بخش ۸: سه علت + جدول + آزمون مثال نقض |
+
+### تصمیم‌هایی که رد شدند (و چرا)
+
+* **افزودن یک حلقهٔ retry دیگر روی سوپروایزر** — قبلاً هم رد شده بود؛ لایهٔ خطا را پنهان
+  می‌کند و پاریتی با v2rayNG نمی‌سازد.
+* **حذف کامل probe** — وسوسه‌انگیز بود (v2rayNG probe ندارد)، ولی این probe تنها چیزی است
+  که زنجیرهٔ «روی کاغذ ready ولی مرده» را تشخیص می‌دهد. به‌جای حذف، از سر راه ترافیک
+  برداشته شد.
+* **تغییر `tunnel.ipv4` هیو به آدرس TUN** — کامنت `TunnelConfig` می‌گوید باید یکی باشند،
+  ولی این مقدار در همهٔ بیلدهای کارکننده همین بوده؛ تغییرش در این چرخه ریسک بی‌دلیل بود.
+  در کامنت کد به‌عنوان «آگاهانه دست‌نخورده» ثبت شد.
+
+### ۹.۹.۱ نتیجهٔ CI — اول سبز
+
+**ران `50622794486` (کامیت `9811720`) — نتیجه: `success`، هر سه job:**
+
+| Job | نتیجه | زمان |
+|---|---|---|
+| `arm64-v8a` (شامل `Unit tests`، یعنی همان ۳۱ سوئیت با تست‌های جدید) | ✅ success | ۴۹۰ ثانیه |
+| `armeabi-v7a` | ✅ success | ۶۵۲ ثانیه |
+| `Sign & publish both APKs` | ✅ success | ۲۵ ثانیه |
+
+بدون شکست میانی؛ هر سه تست جدید کامپایل و پاس شدند (لوکال اجرا نشد — بند ۱۰ بالا).
+
+### ۹.۹.۲ نقص جانبی که همین حالا پیدا و اصلاح شد: تگ ریلیز بازنویسی می‌شد
+
+در جریان ثبت نتیجه معلوم شد job امضا با `gh release upload --clobber` فایل‌ها را روی تگ
+**موجود** `v1.7.0-aether-b13` بازنویسی می‌کند، چون `TAG` از `versionCode` ساخته می‌شود و
+آن هنوز ۱۳ بود:
+
+```
+تگ v1.7.0-aether-b13  (published_at همان 11:01:30Z قبلی — یعنی ریلیز جدیدی ساخته نشده)
+  BigRocket-arm64-v8a.apk      46226521  sha256:085f40d0…de05375   ← بایت‌های جدید
+  BigRocket-armeabi-v7a.apk    45616235  sha256:af82799c…57ad6d7   ← بایت‌های جدید
+```
+
+یعنی دو بیلد مختلف با یک نام/تگ منتشر شده بودند (sha قبلی b13: `6071199e…cebf54` و
+`742d0dfc…2119b`). اصلاح: `versionCode = 14` ⇒ بیلد بعدی تگ تازهٔ `v1.7.0-aether-b14`
+می‌سازد و b13 دست‌نخورده به‌عنوان تاریخچه می‌ماند. این با کامنت خود `versionCode` در
+`build.gradle.kts` هم هم‌راستاست («هر بیلد تازه باید نصب قدیمی را upgrade کند»).
