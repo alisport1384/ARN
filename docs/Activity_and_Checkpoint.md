@@ -242,6 +242,44 @@ bash -n scripts/*.sh                                  →  بدون خطا
 اصلاحات، و **آزمون مثال نقض** برای هر تصمیم (شامل مواردی که عمداً دست نخوردند:
 `sockopt`, `mux`, `geoip`, واک‌داگ دوم).
 
-#### ۹.۸ نتیجهٔ CI
+#### ۹.۸ نتیجهٔ CI — سه ران قرمز، سپس سبز کامل
 
-*(پایین‌تر، پس از پایان ران، به‌روزرسانی می‌شود.)*
+**ران نهایی:`50615544862` (کامیت `3591e4b`) — نتیجه: `success`، سه job جدا:**
+
+| Job | نقش | نتیجه | زمان |
+|---|---|---|---|
+| `arm64-v8a` | استیج + کامپایل بومی + تست واحد + ساخت APK ۶۴ بیتی | ✅ success | ۵۵۵ ثانیه |
+| `armeabi-v7a` | استیج + کامپایل بومی + ساخت APK ۳۲ بیتی (تست‌ها عمداً skip) | ✅ success | ۶۱۸ ثانیه |
+| `Sign & publish both APKs` | امضای هر دو با **یک** کلید + انتشار ریلیز | ✅ success | ۳۳ ثانیه |
+
+**آرتیفکت‌ها (چهار فایل، جداگانه):**
+
+```
+BigRocket-arm64-v8a-unsigned.apk      46,143,162 bytes   (خروجی job ۶۴ بیتی)
+BigRocket-armeabi-v7a-unsigned.apk    45,536,440 bytes   (خروجی job ۳۲ بیتی)
+BigRocket-arm64-v8a.apk               46,222,425 bytes   (امضاشده)
+BigRocket-armeabi-v7a.apk             45,616,235 bytes   (امضاشده)
+```
+
+**ریلیز منتشرشده:** [`v1.7.0-aether-b13`](https://github.com/alisport1384/ARN/releases/tag/v1.7.0-aether-b13)
+
+```
+6071199ea27508abaafc995df53f34c98be55d797516dee5cad6b94ec0cebf54  BigRocket-arm64-v8a.apk
+742d0dfc1ad4ed10fb05d31be231265993e7fe1b79a153c31deb49a28902119b  BigRocket-armeabi-v7a.apk
+```
+
+##### سه ران قرمز و علت دقیق هر کدام (طبق دستور «اگر مطمئن بودی و شکست خورد، علت را بنویس»)
+
+| ران | مرحلهٔ شکست | علت واقعی | اصلاح |
+|---|---|---|---|
+| `50611163718` | `Verify natives` در **هر دو** job | چک پاکی ABI درست کار کرد و یک نقص واقعی را گرفت: `scripts/build-natives.sh` بخش hev را از `ABIS` می‌خواند (پس `BR_ABIS` را obeyed می‌کرد) ولی دو فراخوانی `build_aether_abi` برای هر دو معماری **hard-coded** بود ⇒ job ۶۴ بیتی `libaether.so` معماری ۳۲ بیتی را هم می‌ساخت و در `jniLibs` می‌گذاشت (دو کامپایل Rust بی‌مصرف + آلودگی متقابل) | `build_aether_abi` داخل حلقهٔ `ABIS` آمد؛ چک پاکی هم از «نام پوشه» به «فایل `.so`» تغییر کرد تا پوشهٔ خالی باعث قرمز شدن نشود |
+| `50612300468` | `Build BigRocket-armeabi-v7a.apk` | `java.lang.OutOfMemoryError: Metaspace` در `AndroidLintWorkAction` (و بعدش `Failed to stop service LintClassLoaderBuildService`). `MaxMetaspaceSize=384m` برای ایندکس lint روی کل ماژول کم بود؛ job ۶۴ بیتی با همان کد فقط به‌طور حاشیه‌ای پاس شد | `org.gradle.jvmargs` به `-Xmx1536m -XX:MaxMetaspaceSize=640m` |
+| `50613987191` | `Prepare signing key` | `ls: cannot access 'dist/'` — `upload-artifact@v7` با `archive: false` نام آرتیفکت را از **نام فایل** می‌گیرد نه از ورودی `name:`؛ پس آرتیفکت‌ها `BigRocket-<abi>-unsigned.apk` نام گرفتند و الگوی `BigRocket-*-unsigned` صفر آرتیفکت برداشت و در عین حال «Download artifact has finished successfully» گفت | الگو به `BigRocket-*-unsigned.apk` اصلاح شد |
+
+**سبز شدن هر دو بیلد جدا:** `arm64-v8a` و `armeabi-v7a` هر یک job مستقل با لاگ و آرتیفکت
+مستقل هستند و هیچ‌کدام به نتیجهٔ دیگری وابسته نیست؛ `needs: build` فقط job امضا را بعد از
+موفقیت **هر دو** اجرا می‌کند.
+
+**تنها نکتهٔ باقی‌مانده (اختیاری، عمداً انجام نشد):** آرتیفکت‌های `*-unsigned.apk` هم در صفحهٔ
+Actions می‌مانند (خروجی خام دو job بیلد). حذف خودکارشان نیاز به مجوز `actions: write` برای
+`GITHUB_TOKEN` دارد؛ چون امضا/انتشار به آن‌ها وابسته نیست، فقط نویز بصری است، نه نقص.
