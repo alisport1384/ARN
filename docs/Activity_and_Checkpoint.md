@@ -575,3 +575,26 @@ assertEquals("the frame must actually have been dropped", 1, dropped.get())
 می‌شود. برای تگ ریلیز هم اثری ندارد: `b16` منتشر شده و قاعدهٔ «انتشار یک‌بار» جلوی بازنویسی
 آپلودهایش را می‌گیرد (این ران خودش این را ثابت کرد: `Sign & publish` در ران بعدی باید
 warning بدهد و تگ را دست نزند).
+
+### ۹.۱۰.۴ دروازهٔ «انتشار یک‌بار» در عمل + ران سبز پایانی
+
+ران `50647903893` (کامیت `a7353ea`، شامل اصلاح تست mux و retry اعلام‌شدهٔ مرحلهٔ تست):
+**هر سه job سبز** — `arm64-v8a`، `armeabi-v7a`، `Sign & publish both APKs`.
+
+و در همان ران، job انتشار دقیقاً همان کاری را کرد که قاعدهٔ چرخهٔ قبل می‌گفت:
+
+```
+2026-12-20T16:16:59  ::warning::release v1.7.0-aether-b16 already exists and is left
+                     untouched; bump versionCode to publish this build
+```
+
+با بازخوانی API تأیید شد که sha256 آپلودهای `b16` **بدون تغییر** ماندند:
+
+```
+e41576710affde0ab5190bf80cea66898620410d1d13f252edac1aaf3520d4d6  BigRocket-arm64-v8a.apk
+832d34910a534129e6a8a78134928faab89c0fa2f0e8de625f578d627e4bf82c  BigRocket-armeabi-v7a.apk
+beeab214d6b7fe505f731f97aec8d37aa3bc3707365c292d93cc1772e0f51ae9  SHA256SUMS.txt
+```
+
+یعنی دقیقاً همان مشکلی که در `b13`/`b14` رخ می‌داد (دو بایت متفاوت زیر یک URL) دیگر ممکن
+نیست — و این بار با شاهد، نه با ادعا.
