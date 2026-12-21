@@ -116,7 +116,7 @@ class XrayConfigBuilderTest {
         assertTrue(config.optJSONObject("dns") != null)
         val dnsServers = config.getJSONObject("dns").getJSONArray("servers")
         assertEquals(
-            "https://1.1.1.1/dns-query",
+            XrayTuning.DEFAULT_DNS_URL,
             dnsServers.getJSONObject(0).getString("address"),
         )
         // The pasted client routed only TCP with no DNS hijack; ours always hijacks port 53

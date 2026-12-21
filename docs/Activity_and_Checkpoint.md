@@ -893,3 +893,29 @@ v1.7.0-aether-b17  (بدون تغییر: 261e69f7… / 9ee3eb8d…)
 پیشنهادِ فنی: یک hopِ جدیدِ **WireGuard** در همین اپ (کنارِ Psiphon) که کانفیگِ WARP یا Proton را
 بگیرد؛ زیرساختِ hop از قبل هست و کارِ اصلی، تبدیلِ `.conf` به outboundِ `wireguard` در
 `XrayConfigBuilder` است. تصمیمِ ساختش با کاربر است (در پاسخِ همین چرخه پرسیده شد).
+
+### ۹.۱۳.۴ رانِ اولِ `b19` قرمز شد — و درسش
+
+ران `50824504003` (کامیت `ffcacfe`): `arm64-v8a` **failure**، `armeabi-v7a` success، انتشار
+`skipped` (چون یکی از دو معماری نیامد). لاگِ job:
+
+```
+XrayConfigBuilderTest > client json keeps proxy outbound but replaces inbounds routing and sockopt FAILED
+XrayTuningTest > defaults mirror the profile that works in v2rayng FAILED
+```
+
+علت: هر دو تست **رشته‌های قدیمیِ DoH را hardcode کرده بودند** (`https://1.1.1.1/dns-query`)، و با
+تغییرِ پیش‌فرض‌ها به فرمِ نامی، ادعایشان غلط شد — تست درست داشت کارش را می‌کرد، انتظارش کهنه بود.
+اصلاح: هر دو حالا با `XrayTuning.DEFAULT_DNS_URL` / `DEFAULT_FALLBACK_DNS_URL` مقایسه می‌کنند تا
+دیگر با تغییرِ پیش‌فرض نشکنند.
+
+**چرا فقط روی یک معماری؟** منابع یکسان است، پس تفاوت از خودِ تست نیست؛ محتمل‌ترین توضیح این است که
+در jobِ `armeabi-v7a` خروجیِ `testDebugUnitTest` کش/up-to-date شده و اجرا نشده. این را به‌عنوان
+«مشکوک» ثبت می‌کنم، نه «اثبات‌شده» — ولی نتیجه یکی است: نباید به سبز بودنِ یک job اعتماد کرد وقتی
+همان لحظه jobِ دیگر قرمز است.
+
+**درسِ فرآیندی (تکرارِ همان اشتباهِ چرخهٔ قبل):** تست‌های `app/src/test/java/com/bigrocket/`
+بیرون از پکیجِ `service` هستند و در اجرای محلیِ من با `kotlinc` نیامده بودند. این بار برای همان دو
+فایل یک هارنسِ محلی ساختم (`org.json` واقعی + JUnit) و بعد از اصلاح اجرا کردم:
+`XrayTuningTest` ۵ تست OK، `XrayConfigBuilderTest` ۱۵ تست OK. از این به بعد، هر تغییری در
+پیش‌فرض‌های `XrayTuning` باید این دو را هم محلی اجرا کند.

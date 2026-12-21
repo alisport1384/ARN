@@ -2,6 +2,7 @@ package com.bigrocket
 
 import com.bigrocket.service.XrayTuning
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -57,8 +58,13 @@ class XrayTuningTest {
     @Test
     fun `defaults mirror the profile that works in v2rayng`() {
         val tuning = XrayTuning()
-        assertEquals("https://1.1.1.1/dns-query", tuning.dnsUrl)
-        assertEquals("https://8.8.8.8/dns-query", tuning.fallbackDnsUrl)
+        // Hostnames, not literal IPs: a field log showed the literal-IP DoH endpoints failing
+        // certificate validation (no IP SANs) and timing out, which breaks every name lookup.
+        // Asserted through the constants so this cannot rot again.
+        assertEquals(XrayTuning.DEFAULT_DNS_URL, tuning.dnsUrl)
+        assertEquals(XrayTuning.DEFAULT_FALLBACK_DNS_URL, tuning.fallbackDnsUrl)
+        assertTrue(tuning.dnsUrl.startsWith("https://cloudflare-dns.com"))
+        assertTrue(tuning.fallbackDnsUrl!!.startsWith("https://dns.google"))
         assertEquals(true, tuning.blockUdp)
     }
 }
