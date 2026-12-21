@@ -932,3 +932,40 @@ XrayTuningTest > defaults mirror the profile that works in v2rayng FAILED
 | SHA256SUMS.txt | `6b623f7be79b91319a42f5bade403e6ef012f6f94af0d3d1e17edd3bef8de4db` |
 
 `b18` دست‌نخورده ماند (یک `versionCode` = یک انتشار).
+
+## ۱۱) b21 — خروجی Proton کامل حذف شد (تصمیم کاربر)
+
+### ۱۱.۱ درخواست (نقل عین جمله)
+
+> «حذف کن اصلا خوب نیست. پروتون رو کامل حذف کن! فقط روی اتصال و رفع اشکال xray باید کار کنیم.»
+
+### ۱۱.۲ کاری که شد
+
+- کلِ `b20` با **revert** برگشت، نه با دستکاری: `5cc61cf` (مستند انتشار) و `906ea56` (خودِ
+  قابلیت) → کامیت‌های `5f54f44` و `604ac70`.
+- حذف‌شده‌ها: `config/ProtonWireGuardConfig.kt`، `service/ProtonHop.kt`، `service/ProtonEgress.kt`،
+  `service/ExitSpeedTest.kt`، دو فایل تست، `docs/ProtonExit-fa.md`، و همهٔ تغییرات
+  `XrayConfigBuilder` / `AetherEntry` / `BigRocketVpnService` / `UdpRelayEngine` /
+  `MainActivity` / `activity_main.xml`.
+- بازگشتِ `versionCode` به ۱۹ در درخت b20 بی‌معنا بود (b19 و b20 منتشر شده‌اند و یک
+  `versionCode` = یک انتشار)، پس این انتشار **`b21` / `versionCode 21`** است.
+- انتشار `v1.7.0-aether-b20` روی GitHub باقی می‌ماند (دارایی‌های منتشرشده بازنویسی نمی‌شوند) ولی
+  **منسوخ** است و نباید نصب شود؛ نسخهٔ درست `b21` است.
+
+### ۱۱.۳ چرا (دلیل رد شدن، به‌قول خود کاربر)
+
+کاربر گفت «اصلاً خوب نیست». دلیلِ فنی‌اش هم ثبت می‌شود تا دوباره تکرار نشود: طراحیِ b20 ناچار بود
+Proton را **بیرونِ** تونل Aether/WARP بگذارد (WireGuard روی UDP به یک peer ثابت؛ تونل Aether روی
+TCP و زنجیرهٔ SOCKS نمی‌تواند آن را حمل کند). یعنی در `Direct + Aether` عملاً Aether کنار می‌رفت و
+آنچه کاربر می‌خواست — «بایپس در سطح Aether + لوکیشن انتخابی» — به دست نمی‌آمد.
+**نتیجه‌ای که باید حفظ شود:** بدون یک پیاده‌سازیِ WG-over-TCP/SOCKS (مثل MASQUE یا یک shim) هیچ
+خروجیِ WireGuardی نمی‌تواند داخل این زنجیره بنشیند؛ پس این مسیر تا آن زمان بسته است.
+
+### ۱۱.۴ از این به بعد
+
+تمرکز فقط روی **اتصال و رفع اشکال Xray** است. مدرکِ موجود از لاگ دستگاه (`b18`) که همچنان معتبر است:
+
+- `websocket: failed to dial … > EOF` — ۳۱۵ بار، ۷۶ بار در یک دقیقه؛
+- `wifiLoss=1.0` در بخش‌هایی از لاگ;
+- ریشهٔ «وصل است ولی سایت باز نمی‌شود» که در `b19` رفع شد: DoH روی IP خالی (۶۷ × `no IP SANs`،
+  ۸۳ × `context deadline exceeded`).
