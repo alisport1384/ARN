@@ -919,3 +919,16 @@ XrayTuningTest > defaults mirror the profile that works in v2rayng FAILED
 فایل یک هارنسِ محلی ساختم (`org.json` واقعی + JUnit) و بعد از اصلاح اجرا کردم:
 `XrayTuningTest` ۵ تست OK، `XrayConfigBuilderTest` ۱۵ تست OK. از این به بعد، هر تغییری در
 پیش‌فرض‌های `XrayTuning` باید این دو را هم محلی اجرا کند.
+
+### ۹.۱۳.۵ انتشار `b19`
+
+| قلم | مقدار |
+|---|---|
+| کامیت | `ffcacfe` (اصل) + `3d1215d` (اصلاحِ تست‌های کهنه) |
+| ران سبز | `50827472582` — `arm64-v8a` ✅، `armeabi-v7a` ✅، `Sign & publish both APKs` ✅ |
+| انتشار | `v1.7.0-aether-b19` — ۲۰۲۶-۱۲-۲۱T۱۵:۰۸:۳۹Z |
+| arm64-v8a | `BigRocket-arm64-v8a.apk` — ۴۶٫۲۵۱٫۰۴۱ بایت — `c59b1030191f91e0e0d0305902711d3ad22c01a8af17bd641cef69c4d380856c` |
+| armeabi-v7a | `BigRocket-armeabi-v7a.apk` — ۴۵٫۶۴۴٫۸۵۱ بایت — `0073c05ad31de4b54ebe5e58f0d1462df638f0d5fb3afe0ef5f96d1e591b532d` |
+| SHA256SUMS.txt | `6b623f7be79b91319a42f5bade403e6ef012f6f94af0d3d1e17edd3bef8de4db` |
+
+`b18` دست‌نخورده ماند (یک `versionCode` = یک انتشار).
