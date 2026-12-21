@@ -210,11 +210,20 @@ object Forensics {
         if (verdict != null) appendLine("verdict: $verdict")
         appendLine()
         appendLine("How to read the sections below:")
-        appendLine("  [hev-native]  hev-socks5-tunnel's OWN log. \"io timeout\" here means the data")
-        appendLine("                plane closed the session, not the server and not the network.")
+        appendLine("  [hev-native]  hev-socks5-tunnel's OWN log. An \"io timeout\" there means the data")
+        appendLine("                plane closed that session itself. Read it by protocol: a TCP session")
+        appendLine("                ended that way is a real drop; a UDP flow expiring is housekeeping")
+        appendLine("                (this chain blocks UDP, so every QUIC/DNS flow is black-holed and")
+        appendLine("                expires on its own timer). The counter names say which is which.")
         appendLine("  [forensics]   our timeline: engine switches, chain rebuilds, session reasons,")
-        appendLine("                network/power transitions, stall episodes.")
+        appendLine("                network/power transitions, stall episodes, entry moves.")
+        appendLine("  [hev-native] capture #1..#3 are the runs before the current one - kept so a")
+        appendLine("                restart storm cannot erase the evidence of the drop itself.")
         appendLine("  [app]         the opt-in detailed app log (present only if it was enabled).")
+        appendLine("")
+        appendLine("Chain entry today: hev dials a fixed local relay (127.0.0.1:1849) which forwards")
+        appendLine("to the live entry (Psiphong hop 1821, Xray 1839). A move of that entry no longer")
+        appendLine("restarts hev, so live sessions survive it; \"relay_entry_moves\" counts the moves.")
     }
 
     /**
@@ -223,15 +232,21 @@ object Forensics {
      */
     private fun diagnose(): String? {
         val c = reasons.snapshot().toMap()
-        val hevIoTimeouts = c["hev_io_timeout"] ?: 0
+        val hevTcpTimeouts = c["hev_tcp_timeout"] ?: 0
+        val hevUdpTimeouts = c["hev_udp_timeout"] ?: 0
+        val hevUnknownTimeouts = c["hev_timeout_unknown_kind"] ?: 0
         val hevConnectFail = c["hev_connect_failed"] ?: 0
         val chainRestarts = c["chain_restart"] ?: 0
         val engineSwitches = c["engine_switch"] ?: 0
+        val relayRepoints = c["relay_entry_moves"] ?: 0
         val stalls = c["stall_episodes"] ?: 0
         return when {
-            hevIoTimeouts > 0 ->
-                "hev closed $hevIoTimeouts session(s) on its own read/write timeout - the data " +
-                    "plane, not the server. Check the effective timeouts in the hev config block."
+            // A TCP session ended by the data plane's own timer is the drop the user reports.
+            hevTcpTimeouts > 0 ->
+                "hev closed $hevTcpTimeouts TCP session(s) on its own read/write timeout - the " +
+                    "data plane, not the server." +
+                    (if (hevUdpTimeouts > 0) " ($hevUdpTimeouts UDP flow(s) also expired, which is " +
+                        "expected while the chain blocks UDP.)" else "")
             chainRestarts > 0 && stalls > 0 ->
                 "the chain was rebuilt $chainRestarts time(s) and the data plane went silent " +
                     "$stalls time(s) - suspect the upstream, not the session bookkeeping."
@@ -244,6 +259,18 @@ object Forensics {
             stalls > 0 ->
                 "the data plane went silent $stalls time(s) with no restart in between: the " +
                     "tunnel looked up while nothing moved - look at the network lines around each STALL."
+            // Harmless by construction: an entry move that cost no session is the relay working.
+            relayRepoints > 0 ->
+                "the chain entry moved $relayRepoints time(s) but hev was never restarted: live " +
+                    "sessions were preserved (this is the stable-entry relay doing its job)." +
+                    (if (hevUdpTimeouts > 0) " ($hevUdpTimeouts UDP flow(s) expired, which is " +
+                        "expected while the chain blocks UDP.)" else "")
+            // Until this file distinguished them, thousands of UDP expiries were reported as
+            // "hev closed N sessions" - alarming, and pointing at the wrong protocol entirely.
+            hevUdpTimeouts > 0 || hevUnknownTimeouts > 0 ->
+                "no TCP session was ended by hev; the ${hevUdpTimeouts + hevUnknownTimeouts} " +
+                    "timeout(s) in hev's log are UDP flows expiring, which is normal for a chain " +
+                    "that blocks UDP. Look at the engine/relay/stall lines instead."
             else ->
                 "no drop-shaped event was recorded in this capture - if the drop happened " +
                     "before this process started, the evidence is in the previous file (forensics.log.1)."

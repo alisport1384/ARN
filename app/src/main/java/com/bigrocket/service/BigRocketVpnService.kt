@@ -552,12 +552,25 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         //  chain working but exiting through the user's outbound instead of Psiphon - the
         //  switch would look broken while every stage was healthy (same trap as AetherEntry's
         //  doc describes for the Aether chain).
-        val hevSocksPort = when {
+        val chainEntryPort = when {
             chainMode == UpstreamMode.XRAY && AetherEntry.xrayPsiphonLive ->
                 AetherEntry.xrayPsiphonPort
             chainMode == UpstreamMode.XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
             else -> AetherEntry.tcpPort
         }
+        /*
+         * hev dials a FIXED local port (ChainEntryRelay) which forwards to `chainEntryPort`.
+         * Before this, every move of the chain entry - and in the `Direct + Xray` chain the
+         * entry moves whenever the Psiphong stage becomes ready or not - had to be applied by
+         * restarting hev, which ends every open session. A field log showed exactly that: hev
+         * restarted 12 times in 6 minutes, each restart killing all TCP/UDP sessions at once.
+         * With the relay, a move is `setTarget()`: the port hev dials never changes, so live
+         * sessions are untouched and only NEW connections follow the new entry.
+         * If the relay cannot bind (port taken by a leftover process), we fall back to dialling
+         * the entry directly - identical to the old behaviour, strictly better than no tunnel.
+         */
+        val relay = if (wantHev) ensureChainRelay(chainEntryPort) else null
+        val hevSocksPort = relay?.let { ChainEntryRelay.PORT } ?: chainEntryPort
         // A port move is only worth acting on while the chain actually is ready: the entry
         // listener may simply not exist yet, and restarting onto a dead port would trade a
         // working tunnel for a broken one. The move is picked up on the next ready tick
@@ -993,11 +1006,18 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                     // listener: the entry port only flips once the stage really serves.
                     AppLogger.log("VpnService", "applyUpstreamChoice: starting the Psiphon stage of Direct + Xray")
                     XrayPsiphonHop.start(applicationContext, upstreamPort = EmbeddedXrayRuntime.SOCKS_PORT)
-                    val live = XrayPsiphonHop.isRunning()
+                    // isTunnelReady(), NOT isRunning(): a spawned client is not a serving one.
+                    // This file used to answer the "is the hop the chain entry?" question three
+                    // different ways - `ready` in the readiness collector, `isRunning()` here and
+                    // in ensureXrayOuterPsiphonStage, and a bare `true` in the branch below - so
+                    // during establishment the flag oscillated, and each flip moved the chain
+                    // entry, which used to mean a full hev restart (see ChainEntryRelay).
+                    val live = XrayPsiphonHop.isTunnelReady()
                     AetherEntry.updateXrayPsiphon(live)
                     if (live) refreshUpstreamModeForEntryChange()
                 } else if (hop.enabled) {
-                    AetherEntry.updateXrayPsiphon(true)
+                    // Spawned but not serving yet: keep the entry on Xray until it really serves.
+                    AetherEntry.updateXrayPsiphon(XrayPsiphonHop.isTunnelReady())
                 }
             }
             EmbeddedAetherRuntime.UpstreamChoice.AETHER_XRAY -> {
@@ -1076,9 +1096,12 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             if (!XrayPsiphonHop.isRunning() || XrayPsiphonHop.needsRestart(applicationContext)) {
                 XrayPsiphonHop.start(applicationContext, upstreamPort = EmbeddedXrayRuntime.SOCKS_PORT)
             }
-            val live = XrayPsiphonHop.isRunning()
+            val live = XrayPsiphonHop.isTunnelReady()
             AetherEntry.updateXrayPsiphon(live)
-            if (live && AetherEntry.xrayPsiphonPort != activeHevSocksPort) {
+            // Compare with where traffic actually goes now: the relay's target when the relay is
+            // in use (then the move is a `setTarget`, no hev restart), the dialled port otherwise.
+            val currentEntry = chainRelay?.activeTarget ?: activeHevSocksPort
+            if (live && AetherEntry.xrayPsiphonPort != currentEntry) {
                 refreshUpstreamModeForEntryChange()
             }
         } else if (!hop.enabled && XrayPsiphonHop.isRunning()) {
@@ -1210,6 +1233,13 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     // (which only understands incremental counts) a delta each cycle - see the comment
     // where it's used.
     @Volatile private var lastHevTotalBytes = 0L
+
+    /**
+     * Stable SOCKS target for hev. See [ChainEntryRelay]: it exists so the chain's entry point
+     * can move (Psiphon stage up/down, Aether <-> Xray) without restarting the packet engine
+     * and killing every live session.
+     */
+    private var chainRelay: ChainEntryRelay? = null
 
     /** Throttle for the once-a-minute power/doze snapshot in the weight loop. */
     @Volatile private var lastPowerSnapshotAt = 0L
@@ -1620,6 +1650,37 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     }
 
     /**
+     * Ensures the stable entry relay is listening and pointing at [entryPort]. Returns it when it
+     * is usable, or null when it is not (caller then dials the entry directly).
+     */
+    private fun ensureChainRelay(entryPort: Int): ChainEntryRelay? {
+        val existing = chainRelay
+        if (existing != null && existing.isRunning) {
+            existing.setTarget(entryPort)
+            return existing
+        }
+        val relay = ChainEntryRelay()
+        val ok = relay.start(entryPort) { why ->
+            Forensics.event("relay", "stable entry relay unavailable ($why) - dialling the chain " +
+                "entry directly, so an entry move will restart hev and drop live sessions")
+        }
+        if (!ok) return null
+        chainRelay = relay
+        Forensics.event("relay", "stable entry relay listening on 127.0.0.1:${ChainEntryRelay.PORT} " +
+            "-> entry $entryPort (hev restart on entry moves is now unnecessary)")
+        return relay
+    }
+
+    private fun stopChainRelay(reason: String) {
+        chainRelay?.let {
+            Forensics.event("relay", "stopping the stable entry relay ($reason), " +
+                "${it.sessionCount} session(s) through it")
+            it.stop()
+        }
+        chainRelay = null
+    }
+
+    /**
      * One line of everything we know, frozen into the log when the stall detector opens an
      * episode. Deliberately one line (`k=v` pairs): it survives log truncation, it is greppable,
      * and it cannot grow into its own storage problem.
@@ -1642,6 +1703,10 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             append(" carried=${TrafficStats.snapshotBytes()}")
             if (hevTraffic != null) append(" hevRx=${hevTraffic.downloadBytes} hevTx=${hevTraffic.uploadBytes}")
             append(" hevLogLines=${HevLogTail.totalLineCount()}")
+            chainRelay?.let { relay ->
+                append(" relayTarget=${relay.activeTarget} relayOpen=${relay.sessionCount}")
+                append(" relayRefused=${relay.refusedCount} relayRepoints=${relay.repointCount}")
+            }
             append(" wifi=${wifiHealth.state} cell=${cellularHealth.state}")
             append(" power=${powerSnapshot()}")
         }
@@ -1685,6 +1750,7 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
             HevTunnel.stop()
             usingHevEngine = false
         }
+        stopChainRelay("tunnel teardown")
         packetRouter?.stop()
         packetRouter = null
 

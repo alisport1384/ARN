@@ -27,7 +27,11 @@ import java.io.File
  */
 object HevLogTail {
     const val FILE_NAME = "hev-tunnel.log"
-    private const val PREV_FILE_NAME = "hev-tunnel.log.1"
+    /**
+     * How many previous runs are kept beside the live log (`hev-tunnel.log.1` ... `.3`).
+     * `.1` is the run before the current one.
+     */
+    private const val MAX_GENERATIONS = 3
     /** Enough raw lines for a report to be useful, not enough to matter in memory. */
     private const val MAX_KEPT_LINES = 1_500
     private const val MAX_NATIVE_LOG_BYTES = 2L * 1024 * 1024
@@ -35,6 +39,22 @@ object HevLogTail {
     private val lines = ArrayDeque<String>()
     private var offset = 0L
     private val counters = LinkedHashMap<String, Int>()
+
+    /**
+     * Session pointer -> "tcp"/"udp", from hev's debug lines (`socks5 session tcp new`).
+     *
+     * WHY: hev's `io timeout` line (hev_socks5_session_idle_wait) does not say which protocol
+     * expired, and the difference is the whole diagnosis. In the first field capture the summary
+     * reported "hev closed 151 sessions" - and re-reading the raw log by pointer showed 28 of 35
+     * timed-out sessions were **UDP** flows. Those are expected: the chain's UDP policy blocks
+     * UDP, so every QUIC/DNS flow the apps open is black-holed and expires on its own timer.
+     * A TCP session ended by that timeout is a real drop; a UDP flow expiring is housekeeping.
+     * Keeping the pointer->kind map (bounded, pointers are reused) lets the two be counted
+     * separately instead of alarming about the wrong one.
+     */
+    private val pointerKinds = object : LinkedHashMap<String, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 512
+    }
 
     @Volatile private var file: File? = null
     @Volatile private var lastPolledAt = 0L
@@ -56,9 +76,15 @@ object HevLogTail {
         val target = fileFor(dir)
         runCatching {
             if (target.exists() && target.length() > 0) {
-                val prev = File(dir, PREV_FILE_NAME)
-                if (prev.exists()) prev.delete()
-                target.renameTo(prev)
+                // Shift .2 -> .3, .1 -> .2, current -> .1. Keeping only ONE generation looked
+                // harmless until a field log showed hev being restarted 12 times in six minutes:
+                // each restart rotated the previous run into .1 and overwrote the run before it,
+                // so the evidence for the earlier drops was gone before anyone could read it.
+                (MAX_GENERATIONS - 1 downTo 1).forEach { generation ->
+                    val from = File(dir, "$FILE_NAME.$generation")
+                    if (from.exists()) from.renameTo(File(dir, "$FILE_NAME.${generation + 1}"))
+                }
+                target.renameTo(File(dir, "$FILE_NAME.1"))
             }
         }
         val writable = runCatching {
@@ -135,9 +161,25 @@ object HevLogTail {
         // hev's format is "[YYYY-MM-DD hh:mm:ss] [L] <message>"; match the message part only so
         // timestamps and level letters cannot confuse the match.
         val message = line.substringAfter("] [", "").substringAfter("] ", line)
+        val pointer = line.substringAfter("] [", "").substringAfter("] ", "").substringBefore(' ')
         val reason: String? = when {
-            message.contains("io timeout") -> "hev_io_timeout"
-            message.contains("socks5 session connect") -> null      // normal, too noisy to count
+            message.contains("session udp new") -> {
+                if (pointer.isNotEmpty()) pointerKinds[pointer] = "udp"
+                null
+            }
+            message.contains("session tcp new") -> {
+                if (pointer.isNotEmpty()) pointerKinds[pointer] = "tcp"
+                null
+            }
+            message.contains("io timeout") -> when (pointerKinds[pointer]) {
+                "tcp" -> "hev_tcp_timeout"
+                "udp" -> "hev_udp_timeout"
+                // Kind unknown (its "new" line was already rotated away): count it apart so the
+                // verdict never claims a protocol it cannot back up.
+                else -> "hev_timeout_unknown_kind"
+            }
+            message.contains("socks5 client connect [") -> null     // per-session, too noisy
+            message.contains("socks5 session connect") -> null
             message.contains("session terminate") -> null
             message.contains("connect failed") || message.contains("session connect failed") ->
                 "hev_connect_failed"
@@ -147,8 +189,13 @@ object HevLogTail {
         if (reason != null) {
             counters[reason] = (counters[reason] ?: 0) + 1
             Forensics.reasons.bump(reason)
-            // The individual timeout is worth a line of its own: it is the drop itself.
-            Forensics.event("hev", "native: $message")
+            when (reason) {
+                // A TCP session killed by the data plane's own timer IS the drop the user
+                // reports, so it deserves a full line in the structural timeline.
+                "hev_tcp_timeout", "hev_connect_failed" -> Forensics.event("hev", "native: $message ($reason)")
+                // UDP expiries are expected while the chain blocks UDP; detail level only.
+                else -> Forensics.detail("hev", "native: $message ($reason)")
+            }
         }
     }
 
@@ -179,11 +226,13 @@ object HevLogTail {
         }
         if (includePrevious) {
             val dir = file?.parentFile
-            val prev = dir?.let { File(it, PREV_FILE_NAME) }?.takeIf { it.exists() }
-            if (prev != null) {
-                appendLine()
-                appendLine("== [hev-native] previous capture (the run before the last hev restart) ==")
-                runCatching { prev.readLines().takeLast(1_200) }.getOrNull()?.forEach { appendLine(it) }
+            (1..MAX_GENERATIONS).forEach { generation ->
+                val prev = dir?.let { File(it, "$FILE_NAME.$generation") }?.takeIf { it.exists() }
+                if (prev != null) {
+                    appendLine()
+                    appendLine("== [hev-native] capture #$generation before the current run ==")
+                    runCatching { prev.readLines().takeLast(800) }.getOrNull()?.forEach { appendLine(it) }
+                }
             }
         }
     }

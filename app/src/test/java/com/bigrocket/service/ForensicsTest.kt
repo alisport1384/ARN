@@ -67,10 +67,32 @@ class ForensicsTest {
     }
 
     @Test
-    fun `the verdict names hev when hev reported its own timeout`() {
-        Forensics.reasons.bump("hev_io_timeout", 12)
+    fun `the verdict names hev when a TCP session died on hev's own timer`() {
+        Forensics.reasons.bump("hev_tcp_timeout", 12)
+        Forensics.reasons.bump("hev_udp_timeout", 40)
         val summary = Forensics.summary()
-        assertTrue(summary, summary.contains("hev closed 12 session(s) on its own read/write timeout"))
+        assertTrue(summary, summary.contains("hev closed 12 TCP session(s) on its own read/write timeout"))
+        assertTrue("UDP expiries must be named as expected noise", summary.contains("40 UDP flow(s)"))
+    }
+
+    /**
+     * The first field capture produced exactly this shape and the summary then said "hev closed
+     * 151 sessions", which sent the investigation at the wrong protocol: every one of those was a
+     * UDP flow expiring in a chain that blocks UDP.
+     */
+    @Test
+    fun `udp expiries alone never claim that hev dropped a session`() {
+        Forensics.reasons.bump("hev_udp_timeout", 151)
+        val summary = Forensics.summary()
+        assertTrue(summary, summary.contains("no TCP session was ended by hev"))
+        assertTrue("it must not read like a drop", !summary.contains("hev closed 151"))
+    }
+
+    @Test
+    fun `an entry that moved without a hev restart is reported as a success, not a drop`() {
+        Forensics.reasons.bump("relay_entry_moves", 3)
+        val summary = Forensics.summary()
+        assertTrue(summary, summary.contains("the chain entry moved 3 time(s) but hev was never restarted"))
     }
 
     @Test
