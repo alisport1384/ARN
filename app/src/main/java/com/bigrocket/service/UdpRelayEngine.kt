@@ -92,20 +92,8 @@ class UdpRelayEngine(
                 // the transport); Direct mode goes through the single egress object, which is
                 // where the static-IP proxy is applied.
                 val aetherAssociation = when (upstreamMode) {
-                    // AetherEntry.udpPort follows the Proton exit when it is live (Aether's own
-                    // entry otherwise), so DNS/QUIC leave from the same country as TCP.
                     UpstreamMode.AETHER -> AetherUpstream.openUdp(vpnService)
-                    // Same for the Xray chains: the Proton listener replaces Xray's, and only
-                    // then - an exit that is merely armed must not take UDP away from a
-                    // working Xray chain.
-                    UpstreamMode.XRAY -> AetherUpstream.openUdp(
-                        vpnService,
-                        proxyPort = if (AetherEntry.protonLive) {
-                            AetherEntry.protonPort
-                        } else {
-                            EmbeddedXrayRuntime.SOCKS_PORT
-                        },
-                    )
+                    UpstreamMode.XRAY -> AetherUpstream.openUdp(vpnService, proxyPort = EmbeddedXrayRuntime.SOCKS_PORT)
                     UpstreamMode.NONE -> null
                 }
                 val channel = if (aetherAssociation != null) {

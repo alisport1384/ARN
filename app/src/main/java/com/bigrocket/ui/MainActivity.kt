@@ -55,9 +55,6 @@ import com.bigrocket.config.SubscriptionFetcher
 import com.bigrocket.network.DnsConfig
 import com.bigrocket.network.DnsConfigStore
 import com.bigrocket.service.EmbeddedAetherRuntime
-import com.bigrocket.service.ExitSpeedTest
-import com.bigrocket.service.ProtonEgress
-import com.bigrocket.service.ProtonHop
 import com.bigrocket.service.PsiphonHop
 import com.bigrocket.service.XrayPsiphonHop
 import com.bigrocket.service.UpstreamHealth
@@ -130,17 +127,6 @@ class MainActivity : AppCompatActivity() {
     // healthy engine or overwriting a saved choice - the same trap the mode spinner
     // fell into; see setUpstreamChoice's doc.
     private var psiphonHop = PsiphonHop.Settings.OFF
-    // The optional Proton exit (see ProtonHop / ProtonEgress). Same guard purpose as
-    // psiphonHop: the switch fires once while the layout restores itself.
-    private lateinit var switchProtonHop: androidx.appcompat.widget.SwitchCompat
-    private lateinit var tvProtonHopStatus: TextView
-    private lateinit var protonConfigRow: LinearLayout
-    private lateinit var tvProtonConfigInfo: TextView
-    private lateinit var btnProtonConfig: Button
-    private lateinit var btnProtonSpeedTest: Button
-    private lateinit var tvProtonSpeedResult: TextView
-    private var protonHop = ProtonHop.Settings.OFF
-    private var protonSpeedJob: Job? = null
     private lateinit var etXrayConfig: android.widget.EditText
     private lateinit var btnSaveXrayConfig: Button
     private lateinit var btnImportXrayFile: Button
@@ -298,14 +284,6 @@ class MainActivity : AppCompatActivity() {
         psiphonRegionRow = findViewById(R.id.psiphonRegionRow)
         spinnerPsiphonRegion = findViewById(R.id.spinnerPsiphonRegion)
         setupPsiphonHopControls()
-        switchProtonHop = findViewById(R.id.switchProtonHop)
-        tvProtonHopStatus = findViewById(R.id.tvProtonHopStatus)
-        protonConfigRow = findViewById(R.id.protonConfigRow)
-        tvProtonConfigInfo = findViewById(R.id.tvProtonConfigInfo)
-        btnProtonConfig = findViewById(R.id.btnProtonConfig)
-        btnProtonSpeedTest = findViewById(R.id.btnProtonSpeedTest)
-        tvProtonSpeedResult = findViewById(R.id.tvProtonSpeedResult)
-        setupProtonHopControls()
         etXrayConfig = findViewById(R.id.etXrayConfig)
         btnSaveXrayConfig = findViewById(R.id.btnSaveXrayConfig)
         btnImportXrayFile = findViewById(R.id.btnImportXrayFile)
@@ -1099,15 +1077,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * The entry the probe should dial: wherever traffic really goes right now. The Proton exit
-     * outranks everything (it is a transport of its own), then the Psiphon hop in front of
-     * Xray, then Xray's own listener. All of them are SOCKS5 on loopback.
+     * The entry the probe should dial: the Psiphon hop in front of Xray when it is live (that is
+     * where traffic really goes), Xray's own listener otherwise. Both are SOCKS5 on loopback.
      */
-    private fun chainEntryPortForProbe(): Int = when {
-        AetherEntry.protonLive -> AetherEntry.protonPort
-        AetherEntry.xrayPsiphonLive -> AetherEntry.xrayPsiphonPort
-        else -> EmbeddedXrayRuntime.SOCKS_PORT
-    }
+    private fun chainEntryPortForProbe(): Int =
+        if (AetherEntry.xrayPsiphonLive) AetherEntry.xrayPsiphonPort else EmbeddedXrayRuntime.SOCKS_PORT
 
     private fun setUpstreamChoice(choice: UpstreamChoice) {
         if (upstreamChoice == choice) return
@@ -1174,12 +1148,7 @@ class MainActivity : AppCompatActivity() {
         // NONE has no proxy stage at all, so it must not show the switch.
         val hopSupported = PsiphonHop.appliesTo(upstreamChoice) ||
             XrayPsiphonHop.appliesTo(upstreamChoice)
-        // The Proton exit applies to every chain with a local entry, so the card stays up for
-        // it even where the Psiphon stage has nothing to hang on (and vice versa).
-        val protonSupported = ProtonHop.appliesTo(upstreamChoice)
-        psiphonHopSection.visibility =
-            if (hopSupported || protonSupported) View.VISIBLE else View.GONE
-        syncProtonHopControls(ProtonHop.effective(this, upstreamChoice))
+        psiphonHopSection.visibility = if (hopSupported) View.VISIBLE else View.GONE
         // The saved switch is shared by both chains (one user intent, two mechanisms).
         // effective() reflects whether THIS chain can honour it.
         syncPsiphonHopControls(
@@ -1266,13 +1235,6 @@ class MainActivity : AppCompatActivity() {
         psiphonHop = normalized
         PsiphonHop.write(this, normalized)
         syncPsiphonHopControls(normalized)
-        // One exit at a time: arming Psiphon while Proton is armed would promise a hop inside
-        // a tunnel that Proton has replaced. ProtonHop.write refuses the stored combination
-        // the other way round, so this is the missing half of the same rule.
-        if (normalized.enabled && protonHop.enabled) {
-            runCatching { ProtonHop.write(this, protonHop.copy(enabled = false)) }
-            syncProtonHopControls(protonHop.copy(enabled = false))
-        }
         Toast.makeText(
             this,
             if (normalized.enabled) "مرحله Psiphon روشن شد" else "مرحله Psiphon خاموش شد",
@@ -1286,203 +1248,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
-    // ------------------------------------------------------------------ Proton exit
-    //
-    // The second, faster exit beside Psiphon: a free Proton VPN WireGuard profile the user
-    // pastes (.conf from account.protonvpn.com). It is NOT a hop inside the chain - WireGuard
-    // is UDP to a fixed peer, which neither Aether's tunnel nor SOCKS chaining can carry - so
-    // while it is armed it becomes the outer transport (ProtonEgress). Everything below is
-    // presentation and persistence only: the Service reconciles the actual core
-    // (applyUpstreamChoice -> ensureProtonExit).
-
-    /**
-     * Ties the Proton card to persistence and to the Service.
-     *
-     * Like the Psiphon card, nothing is started from here: the exit is armed, written, and the
-     * Service is nudged with ACTION_UPSTREAM_CHANGED. The Service decides when the core comes
-     * up, and the chain entry only moves once ProtonEgress.ready says a request came back.
-     */
-    private fun setupProtonHopControls() {
-        switchProtonHop.setOnCheckedChangeListener { _, checked ->
-            if (checked == protonHop.enabled) return@setOnCheckedChangeListener
-            applyProtonHop(protonHop.copy(enabled = checked))
-        }
-        btnProtonConfig.setOnClickListener { showProtonConfigDialog() }
-        btnProtonSpeedTest.setOnClickListener { runExitSpeedTest() }
-        syncProtonHopControls(ProtonHop.effective(this, loadUpstreamChoice()))
-        // The status line is the only place the live exit (country + IP) or its failure reason
-        // is visible without opening the log, so it follows the runtime's own snapshot.
-        lifecycleScope.launch {
-            ProtonEgress.status.collectLatest {
-                if (::tvProtonHopStatus.isInitialized) tvProtonHopStatus.text = protonStatusText()
-            }
-        }
-    }
-
-    /** Mirrors [settings] into the controls without re-entering the change listeners. */
-    private fun syncProtonHopControls(settings: ProtonHop.Settings) {
-        if (switchProtonHop.isChecked != settings.enabled) {
-            switchProtonHop.setOnCheckedChangeListener(null)
-            switchProtonHop.isChecked = settings.enabled
-            switchProtonHop.setOnCheckedChangeListener { _, checked ->
-                if (checked != protonHop.enabled) applyProtonHop(protonHop.copy(enabled = checked))
-            }
-        }
-        protonHop = settings
-        protonConfigRow.visibility = if (settings.enabled) View.VISIBLE else View.GONE
-        val parsed = ProtonHop.parse(settings)
-        tvProtonConfigInfo.text = if (parsed.ok) {
-            "کانفیگ ثبت‌شده: " + (parsed.config?.describe() ?: "")
-        } else {
-            if (settings.configured) parsed.error else "کانفیگ Proton ثبت نشده است."
-        }
-        tvProtonHopStatus.text = protonStatusText()
-        // Arming Proton disarms Psiphon (ProtonHop.write enforced the same in prefs); the
-        // Psiphon card has to show that, or the two switches would disagree with reality.
-        if (settings.enabled && psiphonHop.enabled) {
-            psiphonHop = PsiphonHop.Settings.OFF
-            syncPsiphonHopControls(psiphonHop)
-        }
-    }
-
-    private fun protonStatusText(): String {
-        if (!protonHop.enabled) return "خاموش — ترافیک از مسیر بالا خارج می‌شود"
-        val parsed = ProtonHop.parse(protonHop)
-        if (!parsed.ok) return "روشن — ${parsed.error}"
-        val live = ProtonEgress.status.value
-        val endpoint = parsed.config?.endpoint.orEmpty()
-        return when {
-            live.ready && live.exitLabel.isNotEmpty() ->
-                "روشن — خروجی: ${live.exitLabel} (سرور ${endpoint})"
-            live.ready -> "روشن — خروجی برقرار است (سرور $endpoint)"
-            live.error.isNotEmpty() -> "روشن — ${live.error}"
-            else -> "روشن — در حال برقراری خروجی از $endpoint"
-        }
-    }
-
-    /** Persists a Proton change and asks the Service to converge onto it. */
-    private fun applyProtonHop(settings: ProtonHop.Settings) {
-        if (settings == protonHop) return
-        val ok = runCatching { ProtonHop.write(this, settings) }.isSuccess
-        if (!ok) {
-            Toast.makeText(this, "ذخیره‌سازی تنظیم Proton ناموفق بود", Toast.LENGTH_LONG).show()
-            return
-        }
-        syncProtonHopControls(settings)
-        Toast.makeText(
-            this,
-            if (settings.enabled) "خروجی Proton روشن شد" else "خروجی Proton خاموش شد",
-            Toast.LENGTH_SHORT,
-        ).show()
-        nudgeServiceForExitChange()
-    }
-
-    /** Multi-line paste box for the `.conf`; also the only way to remove a saved profile. */
-    private fun showProtonConfigDialog() {
-        val input = android.widget.EditText(this).apply {
-            setText(protonHop.config)
-            hint = "[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\nMTU = 1420\n\n" +
-                "[Peer]\nPublicKey = ...\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 146.70.199.34:51820"
-            isSingleLine = false
-            minLines = 8
-            maxLines = 14
-            gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            setTextColor(android.graphics.Color.WHITE)
-            setPadding(24, 16, 24, 16)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("کانفیگ Proton (فایل .conf)")
-            .setMessage(
-                "فایل را از account.protonvpn.com بسازید و همین‌جا بچسبانید. " +
-                    "کلید خصوصی رمزنگاری‌شده ذخیره می‌شود و هیچ‌جا در لاگ نمی‌آید.",
-            )
-            .setView(input)
-            .setPositiveButton("ذخیره") { _, _ -> saveProtonConfig(input.text.toString()) }
-            .setNeutralButton("حذف") { _, _ -> saveProtonConfig("") }
-            .setNegativeButton("انصراف", null)
-            .show()
-    }
-
-    private fun saveProtonConfig(text: String) {
-        val trimmed = text.trim()
-        val candidate = if (trimmed.isEmpty()) {
-            protonHop.copy(config = "")
-        } else {
-            // Validate BEFORE saving: a profile the core cannot use would otherwise sit there
-            // looking configured while every launch fails.
-            val parsed = ProtonHop.parse(protonHop.copy(config = trimmed))
-            if (!parsed.ok) {
-                Toast.makeText(this, parsed.error, Toast.LENGTH_LONG).show()
-                return
-            }
-            Toast.makeText(
-                this,
-                "کانفیگ Proton ذخیره شد: ${parsed.config?.endpoint.orEmpty()}",
-                Toast.LENGTH_SHORT,
-            ).show()
-            protonHop.copy(config = trimmed)
-        }
-        val ok = runCatching { ProtonHop.write(this, candidate) }.isSuccess
-        if (!ok) {
-            Toast.makeText(this, "ذخیره‌سازی کانفیگ Proton ناموفق بود", Toast.LENGTH_LONG).show()
-            return
-        }
-        syncProtonHopControls(candidate)
-        nudgeServiceForExitChange()
-    }
-
-    /**
-     * Runs the throughput probe through whatever exit is live right now.
-     *
-     * Deliberately measured through the real chain entry rather than "Proton only": the number
-     * a user wants is the one their traffic will get, and with Proton off that is the tunnel or
-     * the Psiphon stage. See [ExitSpeedTest] for the targets and the 8 s window.
-     */
-    private fun runExitSpeedTest() {
-        if (protonSpeedJob?.isActive == true) return
-        val entry = exitEntryPortForSpeedTest()
-        if (entry <= 0) {
-            Toast.makeText(this, "اول VPN را وصل کنید، بعد سرعت خروجی را تست کنید", Toast.LENGTH_LONG).show()
-            return
-        }
-        tvProtonSpeedResult.visibility = View.VISIBLE
-        tvProtonSpeedResult.text = "در حال تست سرعت از خروجی فعال (۸ ثانیه)…"
-        btnProtonSpeedTest.isEnabled = false
-        protonSpeedJob = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { ExitSpeedTest.run(entry, 8_000) }
-            tvProtonSpeedResult.text = if (result.ok) {
-                "سرعت خروجی فعال: ${result.text} — ${result.bytes / 1024} کیلوبایت در " +
-                    "${result.elapsedMs} میلی‌ثانیه (${result.note})"
-            } else {
-                "تست سرعت ناموفق: ${result.note}"
-            }
-            btnProtonSpeedTest.isEnabled = true
-            AppLogger.log(
-                "SpeedTest",
-                "entry=$entry ok=${result.ok} mbps=" + String.format(java.util.Locale.US, "%.1f", result.mbps) +
-                    " bytes=${result.bytes} note=${result.note}",
-            )
-        }
-    }
-
-    /** The local SOCKS entry traffic is really leaving through, or 0 when nothing is up. */
-    private fun exitEntryPortForSpeedTest(): Int = when {
-        AetherEntry.protonLive -> AetherEntry.protonPort
-        AetherEntry.xrayPsiphonLive -> AetherEntry.xrayPsiphonPort
-        EmbeddedXrayRuntime.isRunning() -> EmbeddedXrayRuntime.SOCKS_PORT
-        EmbeddedAetherRuntime.isRunning() -> AetherEntry.tcpPort
-        else -> 0
-    }
-
-    private fun nudgeServiceForExitChange() {
-        if (BigRocketVpnService.runningInstance != null) {
-            startService(
-                Intent(this, BigRocketVpnService::class.java)
-                    .setAction(BigRocketVpnService.ACTION_UPSTREAM_CHANGED)
-            )
-        }
-    }
 
     private fun observeBondingStatus() {
         lifecycleScope.launch {

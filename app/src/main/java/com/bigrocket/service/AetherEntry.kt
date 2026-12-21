@@ -61,33 +61,6 @@ internal object AetherEntry {
     }
 
 
-    /**
-     * The Proton exit ([ProtonEgress]). It outranks every other entry: [ProtonHop.PORT] is a
-     * WireGuard tunnel straight to Proton's peer, i.e. a transport of its own, so while it is
-     * live neither the Aether entry nor the Psiphon client is in the path - traffic entering
-     * its listener leaves through Proton's country.
-     *
-     * Both TCP *and* UDP follow it, unlike Psiphon: the WireGuard outbound carries UDP
-     * natively, so names and QUIC leave from the same exit as everything else. Pointing them
-     * anywhere else would leak the device's real location through the resolver.
-     */
-    @Volatile var protonLive: Boolean = false
-        private set
-
-    /** Port of the live Proton exit; 0 when it is not live. */
-    @Volatile var protonPort: Int = 0
-        private set
-
-    /** Publishes the Proton entry. [hopLive] is true only once the exit proved a request. */
-    fun updateProton(hopLive: Boolean, hopPort: Int = ProtonHop.PORT) {
-        protonLive = hopLive
-        protonPort = if (hopLive) hopPort else 0
-        // UDP follows Proton, unlike every other hop: the WireGuard outbound carries UDP
-        // natively, so keeping the device's DNS/QUIC on the old entry would leak the real
-        // location through the resolver while TCP left from Proton's country.
-        udpPort = if (hopLive) hopPort else TunnelConfig.SOCKS_PORT
-    }
-
     /** Port for every TCP flow that must leave through the active chain. */
     @Volatile var tcpPort: Int = TunnelConfig.SOCKS_PORT
         private set
@@ -108,17 +81,11 @@ internal object AetherEntry {
     fun update(hopLive: Boolean) {
         psiphonLive = hopLive
         tcpPort = if (hopLive) PsiphonHop.BIND_PORT else TunnelConfig.SOCKS_PORT
-        // Psiphon carries TCP only, so UDP stays on the tunnel's own entry - but the Proton
-        // exit, when live, is the entry for UDP as well (see updateProton).
-        udpPort = if (protonLive) protonPort else TunnelConfig.SOCKS_PORT
+        udpPort = TunnelConfig.SOCKS_PORT
     }
 
     /** Back to the plain tunnel entry (every stop(), and every launch that is not hopped). */
-    fun reset() {
-        update(false)
-        updateProton(false)
-        updateXrayPsiphon(false)
-    }
+    fun reset() = update(false)
 
     /** The port the TUN-side consumer (hev / relays / Xray's chain port) must dial. */
     fun entryPort(chainUsesAether: Boolean, xrayPort: Int): Int =
