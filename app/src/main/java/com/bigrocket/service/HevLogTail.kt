@@ -28,10 +28,11 @@ import java.io.File
 object HevLogTail {
     const val FILE_NAME = "hev-tunnel.log"
     /**
-     * How many previous runs are kept beside the live log (`hev-tunnel.log.1` ... `.3`).
-     * `.1` is the run before the current one.
+     * How many previous runs are kept beside the live log. One is enough now: the significant
+     * lines are mirrored into the app log as they are parsed, so the raw file is only a short
+     * buffer, not the evidence of record.
      */
-    private const val MAX_GENERATIONS = 3
+    private const val MAX_GENERATIONS = 1
     /** Enough raw lines for a report to be useful, not enough to matter in memory. */
     private const val MAX_KEPT_LINES = 1_500
     private const val MAX_NATIVE_LOG_BYTES = 2L * 1024 * 1024
@@ -209,31 +210,10 @@ object HevLogTail {
 
     fun recent(count: Int = 400): List<String> = synchronized(lines) { lines.toList().takeLast(count) }
 
-    fun exportText(includePrevious: Boolean = true): String = buildString {
-        appendLine("== [hev-native] hev-socks5-tunnel's own log ==")
-        appendLine("lines parsed: ${totalLineCount()}, kept: ${lineCount()}, counters: " +
-            (countersSnapshot().joinToString(", ") { "${it.first}=${it.second}" }.ifEmpty { "none" }))
-        if (lastPolledAt != 0L) {
-            appendLine("last poll: ${(System.currentTimeMillis() - lastPolledAt) / 1000}s ago " +
-                "(a gap here means the tailer stopped, not that hev went quiet)")
-        }
-        appendLine()
-        val kept = recent(MAX_KEPT_LINES)
-        if (kept.isEmpty()) {
-            appendLine("(empty - hev has not written anything yet, or log-file was not accepted)")
-        } else {
-            kept.forEach { appendLine(it) }
-        }
-        if (includePrevious) {
-            val dir = file?.parentFile
-            (1..MAX_GENERATIONS).forEach { generation ->
-                val prev = dir?.let { File(it, "$FILE_NAME.$generation") }?.takeIf { it.exists() }
-                if (prev != null) {
-                    appendLine()
-                    appendLine("== [hev-native] capture #$generation before the current run ==")
-                    runCatching { prev.readLines().takeLast(800) }.getOrNull()?.forEach { appendLine(it) }
-                }
-            }
-        }
-    }
+    /**
+     * NOTE: [exportText] is gone. The separate forensics report it fed was removed - the user
+     * wants one log, the app's own. The significant lines (a TCP session ended by hev's own
+     * timer, a refused connect) are still recorded, because [classify] forwards them to
+     * [Forensics], which writes them into the app log when the log switch is on.
+     */
 }

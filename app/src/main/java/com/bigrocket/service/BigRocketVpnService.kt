@@ -316,19 +316,17 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         super.onCreate()
         AppLogger.init(this)
         AppLogger.log("VpnService", "onCreate() pid=${Process.myPid()}")
-        // Attach the always-on forensics recorder and give it a snapshot provider: when the stall
-        // detector opens an episode, this is the state that gets frozen into the log - a drop
-        // without the surrounding state is the thing that made the last two rounds guesswork.
-        Forensics.attach(this)
-        Forensics.setDetailEnabled(AppLogger.isEnabled())
+        // Structural diagnostics now write into the app's own log (see Forensics), so there is
+        // no recorder to attach or file to open any more. The snapshot provider stays: when the
+        // stall detector opens an episode, this is the state frozen into that log line.
         Forensics.stateProvider = { forensicsStateSnapshot() }
-        // Tell the user, at the moment it happens, that the drop was captured - otherwise the
-        // evidence is on the device and nobody knows to send it.
+        // Tell the user, at the moment it happens, that the tunnel has gone silent - that is a
+        // real event, not a log artefact, and it is the only notification this path sends.
         Forensics.onStall = { silentFor ->
             postAlert(
-                "قطع اتصال ثبت شد",
-                "تونل $silentFor هیچ بایتی جابه‌جا نکرد. گزارش عیب‌یابی ذخیره شد: " +
-                    "منو ← «ارسال گزارش عیب‌یابی…»",
+                "تونل بی‌صدا شد",
+                "هیچ بایتی در $silentFor جابه‌جا نشد. اگر «ثبت لاگ» روشن باشد جزئیاتش در " +
+                    "لاگ داخلی اپ هست (منو ← «ذخیره لاگ…»).",
             )
         }
         Forensics.event("boot", "service created, uptime base reset; power=${powerSnapshot()}")

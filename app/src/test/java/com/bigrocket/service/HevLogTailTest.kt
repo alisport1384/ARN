@@ -27,15 +27,15 @@ class HevLogTailTest {
     fun setUp() {
         dir = Files.createTempDirectory("hevlog").toFile()
         Forensics.clock = { 5_000L }
-        Forensics.setDetailEnabled(false)
-        Forensics.clear()
+        AppLogger.setEnabledForTests(true)
+        AppLogger.clear()
+        Forensics.reasons.clear()
     }
 
     @After
     fun tearDown() {
         dir.deleteRecursively()
-        Forensics.setDetailEnabled(false)
-        Forensics.clear()
+        AppLogger.setEnabledForTests(false)
     }
 
     private fun line(ptr: String, level: String, message: String) =
@@ -75,39 +75,55 @@ class HevLogTailTest {
         assertEquals(1, counter("hev_timeout_unknown_kind"))
     }
 
+    /**
+     * Both timeout kinds now land in the app log (that is where the diagnostics live), so what
+     * matters is that they stay distinguishable there: a UDP expiry must never read like a TCP
+     * session that hev killed.
+     */
     @Test
-    fun `the structural timeline keeps a tcp drop and buries a udp expiry`() {
+    fun `the app log names the protocol of a timeout`() {
         assertTrue(HevLogTail.prepare(dir))
         feed(
             line("0xddd1", "D", "socks5 session tcp new"),
             line("0xeee1", "D", "socks5 session udp new"),
             line("0xeee1", "E", "io timeout"),
         )
-        val afterUdp = Forensics.recent(200).count { it.contains("io timeout") }
+        val afterUdp = AppLogger.recent(200).joinToString("\n")
+        assertTrue("the udp expiry is recorded, clearly labelled", afterUdp.contains("hev_udp_timeout"))
+        assertTrue("and it is never called a tcp drop", !afterUdp.contains("hev_tcp_timeout"))
+
         feed(line("0xddd1", "E", "io timeout"))
-        val afterTcp = Forensics.recent(200).count { it.contains("io timeout") }
-        assertEquals("a UDP expiry must not pollute the always-on timeline", 0, afterUdp)
-        assertEquals("a TCP drop must be visible without detail mode", 1, afterTcp)
-        assertTrue(Forensics.recent(200).any { it.contains("hev_tcp_timeout") })
+        val afterTcp = AppLogger.recent(200).joinToString("\n")
+        assertTrue(afterTcp.contains("hev_tcp_timeout"))
+    }
+
+    /**
+     * The raw file is only a short buffer now: the significant lines are mirrored into the app log
+     * as they are parsed, so the report machinery that used to read it is gone. What still has to
+     * hold is that a restart does not lose the lines that matter and that nothing is exported.
+     */
+    @Test
+    fun `a restart keeps one previous run and there is no export any more`() {
+        assertTrue(HevLogTail.prepare(dir))
+        feed(line("0xt1", "D", "socks5 session tcp new"), line("0xt1", "E", "io timeout"))
+        assertTrue(HevLogTail.prepare(dir))
+        val previous = File(dir, "${HevLogTail.fileFor(dir).name}.1")
+        assertNotNull("the previous run must survive the rotation", previous.takeIf(File::exists))
+        assertTrue(previous.readText().contains("io timeout"))
+        assertTrue("HevLogTail must not export a report", "exportText" !in
+            HevLogTail::class.java.methods.map { it.name })
     }
 
     @Test
-    fun `rotation keeps three previous runs so a restart storm cannot erase the evidence`() {
-        // Four hev runs, each with a distinct marker line. (Three runs only fill .1 and .2 -
-        // the fourth is what proves the oldest one is still there.)
-        listOf("run-one", "run-two", "run-three", "run-four").forEach { run ->
-            assertTrue(HevLogTail.prepare(dir))
-            feed(line("0x1", "E", "marker $run"))
-        }
-        val file = HevLogTail.fileFor(dir)
-        val names = (1..3).map { File(dir, "${file.name}.$it") }
-        names.forEach { file -> assertNotNull("generation ${file.name} must exist", file.takeIf(File::exists)) }
-        val history = names.joinToString("\n") { it.readText() }
-        assertTrue("the oldest run must still be readable", history.contains("run-one"))
-        assertTrue(history.contains("run-two"))
-        assertTrue(history.contains("run-three"))
-        // And the export shows them, because a report is the only thing the reader ever sees.
-        val export = HevLogTail.exportText(includePrevious = true)
-        assertTrue(export.contains("capture #1 before the current run"))
+    fun `a tcp timeout reaches the app log, not a report file`() {
+        AppLogger.setEnabledForTests(true)
+        AppLogger.clear()
+        assertTrue(HevLogTail.prepare(dir))
+        feed(line("0xt2", "D", "socks5 session tcp new"), line("0xt2", "E", "io timeout"))
+        assertTrue(
+            AppLogger.recent(50).toString(),
+            AppLogger.recent(50).any { it.contains("[hev]") && it.contains("hev_tcp_timeout") },
+        )
+        AppLogger.setEnabledForTests(false)
     }
 }

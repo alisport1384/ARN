@@ -14,11 +14,6 @@
         app:showAsAction="never" />
 
     <item
-        android:id="@+id/action_share_log"
-        android:title="ارسال گزارش عیب‌یابی…"
-        app:showAsAction="never" />
-
-    <item
         android:id="@+id/action_clear_log"
         android:title="پاک کردن لاگ‌ها"
         app:showAsAction="never" />

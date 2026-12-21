@@ -695,6 +695,48 @@
             android:orientation="vertical"
             android:padding="18dp">
 
+            <!-- Exit strip: where the traffic actually comes out and how far away it is,
+                 measured through the tunnel every few seconds. Shown only in the
+                 "Direct + Xray" path (MainActivity decides), gone everywhere else so the
+                 Connect button never moves for users on other chains. TEMPORARY feature -
+                 it lives entirely in this row plus one polling loop in MainActivity, so it
+                 can be removed without touching anything else. -->
+            <LinearLayout
+                android:id="@+id/exitStatusRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:background="@drawable/bg_br_subsurface"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="8dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvExitLocation"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="لوکیشن: —"
+                    android:textColor="@color/br_text_primary"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/tvExitLatency"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:fontFamily="monospace"
+                    android:text="— ms"
+                    android:textColor="@color/br_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
             <TextView
                 android:id="@+id/tvVpnStatus"
                 android:layout_width="wrap_content"

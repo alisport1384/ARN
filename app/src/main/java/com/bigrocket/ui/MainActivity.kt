@@ -64,8 +64,10 @@ import com.bigrocket.service.XrayConfigStore
 import com.bigrocket.service.DynamicWeightCalculator
 import com.bigrocket.service.NetworkPreferenceStore
 import com.bigrocket.service.AppLogger
+import com.bigrocket.service.ExitStatusProbe
 import com.bigrocket.service.Forensics
-import com.bigrocket.service.LogExporter
+import com.bigrocket.service.AetherEntry
+import com.bigrocket.service.EmbeddedXrayRuntime
 import com.bigrocket.R
 import com.bigrocket.service.BigRocketVpnService
 import com.bigrocket.service.BondingMode
@@ -75,8 +77,11 @@ import com.bigrocket.separator.VirtualSeparatorRuntime
 import com.bigrocket.separator.VirtualSeparatorStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withContext
 
 /** The two modes the app can run in - exactly one embedded upstream is ever active.
@@ -97,6 +102,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvMode: TextView
     private lateinit var tvSpeed: TextView
     private lateinit var tvVpnStatus: TextView
+    /** Exit strip (location + latency). TEMPORARY: see [updateExitStrip] and activity_main.xml. */
+    private lateinit var exitStatusRow: View
+    private lateinit var tvExitLocation: TextView
+    private lateinit var tvExitLatency: TextView
+    private var exitPollJob: Job? = null
     private lateinit var tvUpstreamStatus: TextView
     private lateinit var tvBarLegend: TextView
     private lateinit var barWifi: View
@@ -226,6 +236,7 @@ class MainActivity : AppCompatActivity() {
         // reintroduce a window where the default is still visible.
         upstreamChoice = loadUpstreamChoice()
         initViews()
+        updateExitStrip()
         setSupportActionBar(toolbar)
         setupUpstreamIntegration()
 
@@ -254,6 +265,9 @@ class MainActivity : AppCompatActivity() {
         tvMode = findViewById(R.id.tvMode)
         tvSpeed = findViewById(R.id.tvSpeed)
         tvVpnStatus = findViewById(R.id.tvVpnStatus)
+        exitStatusRow = findViewById(R.id.exitStatusRow)
+        tvExitLocation = findViewById(R.id.tvExitLocation)
+        tvExitLatency = findViewById(R.id.tvExitLatency)
         tvUpstreamStatus = findViewById(R.id.tvUpstreamStatus)
         tvBarLegend = findViewById(R.id.tvBarLegend)
         barWifi = findViewById(R.id.barWifi)
@@ -1007,12 +1021,75 @@ class MainActivity : AppCompatActivity() {
      * NOT the new choice first - a stray "both active at once" state would race both
      * SOCKS upstreams for BigRocketVpnService.setUpstreamMode.
      */
+    // -----------------------------------------------------------------------------------------
+    // Exit strip: "where does traffic come out, and how far is it", refreshed every few seconds.
+    //
+    // Scope is deliberately narrow, because this is a temporary feature the user may cancel:
+    //  - only the "Direct + Xray" path (upstreamChoice == XRAY) shows it;
+    //  - it measures THROUGH the tunnel (ExitStatusProbe dials the chain entry's SOCKS5
+    //    listener), so the number is the real end-to-end latency, not the Wi-Fi's;
+    //  - every few seconds only while this Activity is started and the VPN is up: no polling
+    //    in the background, no wakeups when the screen is off.
+    // Removing the feature = delete this block, the three view fields, the row in
+    // activity_main.xml and service/ExitStatusProbe.kt.
+    // -----------------------------------------------------------------------------------------
+    private val exitStripWanted: Boolean
+        get() = upstreamChoice == UpstreamChoice.XRAY
+
+    private fun updateExitStrip() {
+        exitStatusRow.visibility = if (exitStripWanted) View.VISIBLE else View.GONE
+        if (!exitStripWanted) {
+            exitPollJob?.cancel()
+            exitPollJob = null
+            return
+        }
+        if (!isVpnRunning) {
+            // Not connected: say so instead of polling a listener that is not there.
+            exitPollJob?.cancel()
+            exitPollJob = null
+            tvExitLocation.text = "لوکیشن: —"
+            tvExitLatency.text = "— ms"
+            return
+        }
+        if (exitPollJob?.isActive == true) return
+        exitPollJob = lifecycleScope.launch {
+            while (isActive && isVpnRunning && exitStripWanted) {
+                val snapshot = withContext(Dispatchers.IO) {
+                    runCatching {
+                        ExitStatusProbe.measure("127.0.0.1", chainEntryPortForProbe())
+                    }.getOrNull()
+                }
+                if (snapshot != null) {
+                    tvExitLocation.text = "لوکیشن: ${snapshot.locationText}"
+                    tvExitLatency.text = if (snapshot.latencyMs != null) {
+                        snapshot.latencyText
+                    } else {
+                        "بدون پاسخ"
+                    }
+                    // A failed probe is worth one line once, not one line every five seconds.
+                    if (snapshot.latencyMs == null && snapshot.note != null) {
+                        AppLogger.log("ExitProbe", "no answer through the tunnel (${snapshot.note})")
+                    }
+                }
+                delay(EXIT_REFRESH_MS)
+            }
+        }
+    }
+
+    /**
+     * The entry the probe should dial: the Psiphon hop in front of Xray when it is live (that is
+     * where traffic really goes), Xray's own listener otherwise. Both are SOCKS5 on loopback.
+     */
+    private fun chainEntryPortForProbe(): Int =
+        if (AetherEntry.xrayPsiphonLive) AetherEntry.xrayPsiphonPort else EmbeddedXrayRuntime.SOCKS_PORT
+
     private fun setUpstreamChoice(choice: UpstreamChoice) {
         if (upstreamChoice == choice) return
         AppLogger.log("Upstream", "switching $upstreamChoice -> $choice")
         upstreamChoice = choice
         saveUpstreamChoice(choice)
         renderUpstreamChoice()
+        updateExitStrip()
         // Keep the mode spinner consistent when the choice changes from somewhere else
         // (e.g. the Aether panel toggle). The phantom onItemSelected this triggers is a
         // no-op: setUpstreamChoice returns early on an unchanged choice.
@@ -1320,6 +1397,19 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    override fun onStart() {
+        super.onStart()
+        updateExitStrip()
+    }
+
+    override fun onStop() {
+        // No polling while the screen is away: a data-plane probe every five seconds in the
+        // background is exactly the kind of cost this app is not allowed to add.
+        exitPollJob?.cancel()
+        exitPollJob = null
+        super.onStop()
+    }
+
     private fun startVpnService() {
         AppLogger.log("VPN", "startVpnService() called, upstreamChoice=$upstreamChoice")
         val intent = Intent(this, BigRocketVpnService::class.java)
@@ -1328,6 +1418,7 @@ class MainActivity : AppCompatActivity() {
         isVpnRunning = true
         btnToggleVpn.text = "قطع اتصال BigRocket"
         tvVpnStatus.text = "وضعیت اتصال: VPN فعال"
+        updateExitStrip()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -1363,31 +1454,16 @@ class MainActivity : AppCompatActivity() {
                 saveLogLauncher.launch("bigrocket_log_$timestamp.txt")
                 true
             }
-            R.id.action_share_log -> {
-                // One tap from "it dropped again" to a file the user can send. Written off the
-                // main thread: the export reads the log files and then hands the result to the
-                // share sheet.
-                lifecycleScope.launch {
-                    val file = withContext(Dispatchers.IO) {
-                        runCatching { LogExporter.writeReport(this@MainActivity) }.getOrNull()
-                    }
-                    if (file == null) {
-                        Toast.makeText(this@MainActivity, "ساخت گزارش ناموفق بود", Toast.LENGTH_LONG).show()
-                    } else {
-                        startActivity(LogExporter.shareIntent(this@MainActivity, file))
-                    }
-                }
-                true
-            }
             R.id.action_clear_log -> {
                 androidx.appcompat.app.AlertDialog.Builder(this)
                     .setTitle("پاک کردن لاگ‌ها")
                     .setMessage(
-                        "همهٔ رویدادهای ثبت‌شده (شامل لاگ خود موتور تونل) پاک می‌شود. " +
-                            "اگر قصد ارسال گزارش دارید، اول آن را بفرستید.",
+                        "کل لاگ داخلی اپ (شامل رویدادهای تونل) پاک می‌شود. اگر قصد ارسال آن " +
+                            "را دارید، اول با «ذخیره لاگ…» ذخیره‌اش کنید.",
                     )
                     .setPositiveButton("پاک کن") { _, _ ->
                         Forensics.clear()
+                        AppLogger.clear()
                         Toast.makeText(this, "لاگ‌ها پاک شد", Toast.LENGTH_SHORT).show()
                     }
                     .setNegativeButton("انصراف", null)
@@ -1423,5 +1499,13 @@ class MainActivity : AppCompatActivity() {
         isVpnRunning = false
         btnToggleVpn.text = "شروع اتصال BigRocket"
         tvVpnStatus.text = "وضعیت اتصال: غیرفعال"
+        updateExitStrip()
+    }
+
+    private companion object {
+        /** How often the exit strip re-measures latency (location is cached for a minute inside
+         *  [ExitStatusProbe]). "Every few seconds" - fast enough to notice a dead chain, slow
+         *  enough to cost nothing. */
+        const val EXIT_REFRESH_MS = 5_000L
     }
 }

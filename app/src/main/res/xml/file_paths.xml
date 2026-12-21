@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider paths: exposes only the downloaded-update folder in the app
-     cache to the system package installer. Nothing else is shared. -->
-<paths>
-    <cache-path name="updates" path="updates/" />
-    <!-- Diagnostic exports that the user explicitly asks to share. Written to the cache by
-         LogExporter and handed to whatever app they pick in the share sheet. -->
-    <cache-path name="logs" path="logs/" />
-</paths>

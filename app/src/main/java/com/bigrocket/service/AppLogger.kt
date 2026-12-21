@@ -19,11 +19,12 @@ object AppLogger {
     private const val MAX_MEMORY_LINES = 5_000
     private const val MAX_FILE_BYTES = 2 * 1024 * 1024 // 2MB
     private const val LOG_FILE_NAME = "bigrocket_log.txt"
-    private const val FORENSICS_HEADER =
-        "== BigRocket forensics export ==\n" +
-            "Structural events (engine switches, chain rebuilds, session close reasons, network/\n" +
-            "power transitions, stall episodes) are recorded ALWAYS; the detailed section at the\n" +
-            "bottom exists only when the log switch was on. Read the summary first.\n\n"
+    private const val LOG_HEADER =
+        "== BigRocket app log ==\n" +
+            "One timeline: the app's own lines plus the structural diagnostics that used to live\n" +
+            "in a separate forensics report (engine switches, chain rebuilds, session close\n" +
+            "reasons, entry moves, network/power transitions, stall episodes, hev's own log).\n" +
+            "Nothing here is recorded while the log switch is off.\n\n"
 
     private val timestampFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val memoryBuffer = ArrayDeque<String>()
@@ -122,6 +123,31 @@ object AppLogger {
         }
     }
 
+    /** Empties the in-memory tail and truncates the file - the menu's "پاک کردن لاگ‌ها". */
+    @Synchronized
+    fun clear() {
+        synchronized(memoryBuffer) { memoryBuffer.clear() }
+        logFile?.let { file ->
+            writeExecutor.execute { runCatching { file.writeText("") } }
+        }
+        log("log", "app log cleared by user")
+    }
+
+    /**
+     * Test hook: flips the recording switch without a Context (unit tests have no usable one).
+     * App code goes through [setEnabled], which also persists the preference.
+     */
+    @Synchronized
+    fun setEnabledForTests(value: Boolean) {
+        enabled = value
+    }
+
+    /** Last [count] lines still in memory, newest last - the same text [exportText] starts with.
+     *  Kept for tests and for anything that wants to show the live log without touching disk. */
+    fun recent(count: Int = 200): List<String> = synchronized(memoryBuffer) {
+        memoryBuffer.toList().takeLast(count)
+    }
+
     /** Convenience for logging a caught exception without every call site formatting it by hand. */
     fun logError(tag: String, message: String, error: Throwable) {
         log(tag, "$message: ${error.javaClass.simpleName}: ${error.message}")
@@ -143,22 +169,13 @@ object AppLogger {
             synchronized(memoryBuffer) { memoryBuffer.joinToString("\n") }
         }
         val tunnelLog = runCatching { studio.cluvex.aether.core.DiagnosticsLog.exportText() }.getOrDefault("")
-        // ORDER MATTERS: the summary first (it is the answer), then the native evidence the
-        // summary is derived from, then our own timeline, then the detailed app log. Whoever
-        // reads this file - us, or the user pasting it into a chat - should be able to stop
-        // after the first section and still know what happened.
-        val forensics = runCatching { Forensics.exportText() }.getOrDefault("")
-        val hevNative = runCatching { HevLogTail.exportText() }.getOrDefault("")
+        // The app log IS the report now: the separate forensics report and the hev-native
+        // attachment are gone (the user asked for one log, saved with «ذخیره لاگ…»). The
+        // structural lines still appear here because Forensics forwards them into this log.
         return buildString {
-            append(FORENSICS_HEADER)
-            append(forensics)
-            if (hevNative.isNotBlank()) {
-                append('\n')
-                append(hevNative)
-            }
-            append("\n\n== [app] BigRocket detailed log ==\n")
+            append(LOG_HEADER)
             append("build: $buildStamp\n")
-            append("(present only while «ثبت لاگ» was enabled - this section is the opt-in detail)\n")
+            append("(lines exist only while «ثبت لاگ» was on)\n\n")
             append(ownLog)
             if (tunnelLog.isNotBlank()) {
                 append("\n\n== Aether/tunnel diagnostics ==\n")
