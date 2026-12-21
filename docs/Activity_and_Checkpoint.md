@@ -831,3 +831,65 @@ v1.7.0-aether-b17  (بدون تغییر: 261e69f7… / 9ee3eb8d…)
 حذفِ کامل در چهار جا: ردیفِ `exitStatusRow` در `activity_main.xml`، بلوکِ `updateExitStrip` و سه
 فیلدِ View و `EXIT_REFRESH_MS` در `MainActivity`، و فایلِ `service/ExitStatusProbe.kt` (+ تستش).
 هیچ منطقِ تونل/لاگ به آن وصل نیست.
+
+---
+
+## ۹.۱۳ «ms داریم ولی سایت باز نمی‌شود» — تشخیص از روی لاگِ خودِ کاربر + گزینه‌های لوکیشنِ سریع
+
+### ۹.۱۳.۱ شاهدها (لاگِ `newlog.log.txt`، نسخهٔ `b18`)
+
+```
+17:56:52  [ExitProbe] probe recovered: 🇧🇬 Sofia, BG · 6 ms
+17:57:02  [XrayConfig] built: vless/ws -> 172.67.102.46:443
+17:57:02  [XrayConfig] policy: dns=https://1.1.1.1/dns-query (fallback https://8.8.8.8/dns-query)
+          app/dns: failed ... Post "https://1.1.1.1/dns-query":
+             tls: failed to verify certificate: x509: cannot validate certificate for 1.1.1.1
+                  because it doesn't contain any IP SANs           (۶۷ بار)
+             context deadline exceeded                             (۸۳ بار)
+          transport/internet/websocket: failed to dial to 172.67.102.46:443 > EOF  (۷۶ بار در ۱۷:۵۶)
+```
+
+سه نتیجهٔ قطعی:
+
+1. **عددِ ms دروغ بود.** خروجی بلغارستان است و ۶ میلی‌ثانیه از ایران ممکن نیست. علتش ساختارِ
+   زنجیره است: در `vless/ws` کلاینت لحظه‌ای که WebSocket به **لبهٔ CDN** بالا می‌آید پاسخِ SOCKS را
+   «موفق» می‌دهد، نه وقتی که مقصدِ نهایی وصل شود. پس نوار، فاصلهٔ تا لبه را نشان می‌داد (۶–۹ ms) و
+   همیشه سبز بود، حتی وقتی هیچ بایتی از تونل برنمی‌گشت. **حدسِ کاربر درست بود: ms دروغ بود.**
+2. **اشکالِ واقعی، DNS بود.** DoH روی `https://1.1.1.1/dns-query` خطای گواهی می‌داد (سروری که
+   جواب می‌داد گواهیِ بدونِ IP SAN داشت) و fallbackِ `8.8.8.8` هم timeout می‌شد: یعنی **نام‌ها حل
+   نمی‌شدند** و بی‌DNS هیچ سایتی باز نمی‌شود، هرچند یک CONNECT به IP جواب می‌دهد.
+3. **لایهٔ انتقال هم ناپایدار بود**: ۷۶ بار `websocket ... > EOF` در یک دقیقه. این یکی سمتِ سرور/CDN
+   است (IP کلادفلر `172.67.102.46`، پورت ۴۴۳) و از اپ قابلِ رفع نیست؛ ابزارش همان «اسکنِ Clean IP»
+   و تغییرِ IP/پورتِ سرور است که در اپ هست.
+
+### ۹.۱۳.۲ اصلاح‌های `b19`
+
+| موضوع | قبل | بعد |
+|---|---|---|
+| عددِ ms | زمانِ پاسخِ SOCKS (تا لبهٔ CDN) | **زمان تا اولین بایتِ پاسخِ واقعی** (`www.gstatic.com/generate_204` از داخلِ تونل)؛ اگر بایتی برنگشت، «بدون پاسخ» و یک خطِ صریح در لاگ |
+| پیامِ خطا | «timeout» | تفکیکِ «ورودی وصل نشد» از «تونل جواب نداد» (`no end-to-end response`) |
+| DoH پیش‌فرض | `https://1.1.1.1/dns-query` | `https://cloudflare-dns.com/dns-query` + fallback `https://dns.google/dns-query` |
+| DoHِ ذخیره‌شده | IPِ خالی می‌ماند | `migrateLegacyDoh()` همان سرویس را به فرمِ نامی می‌برد (1.1.1.1→cloudflare-dns.com، 8.8.8.8→dns.google، 9.9.9.9→dns.quad9.net، AdGuard هم همین‌طور) |
+
+تست‌های جدید: `ExitStatusProbeTest` یک مورد گرفت که **دقیقاً همین باگِ کاربر** است (سرورِ SOCKS
+دست‌دادن را قبول می‌کند ولی بایتی نمی‌فرستد → نباید عدد بدهد)، و `XrayTuningDnsTest` (۶ تست) برای
+پیش‌فرض‌ها و migrate. اجرای محلی: `ExitStatusProbeTest` ۱۱، `XrayTuningDnsTest` ۶، `ForensicsTest` ۹،
+`HevLogTailTest` ۵، `ChainEntryRelayTest` ۵، `StallMonitorTest` ۶ — همه سبز.
+
+### ۹.۱۳.۳ گزینه‌های «لوکیشنِ رایگانِ سریع‌تر از سایفون»
+
+جمع‌بندیِ تحقیق (جزئیات و منابع در `docs/FreeExit-Options-fa.md`):
+
+* **Cloudflare WARP** — بی‌سقف و رایگان، سریع‌ترین؛ Xray خودش outboundِ `wireguard` دارد و `wgcf`
+  کلیدهای رایگان می‌دهد. کشور قابلِ انتخاب نیست (تقریبی، با endpoint). اگر UDP throttle بود، نسخهٔ
+  MASQUE روی ۴۴۳.
+* **Proton VPN Free** — بی‌سقف، ۱۰ کشور، و **فایلِ WireGuard قابلِ دانلود** از پنل؛ انتخابِ کشور
+  ممکن است، سرعتِ WireGuard خوب.
+* **hide.me Free** — بی‌سقف، ۸ لوکیشن، ولی کند.
+* **Windscribe Free** — ۱۰GB/ماه، ۱۰ کشور.
+* **VPNBook** — کانفیگِ رایگانِ WireGuard در ۵ کشور، بدونِ حساب؛ پایداری‌اش متغیر.
+* **Psiphon** — برای «عبور» بهترین، برای «سرعت» بدترین؛ به‌عنوان آخرین راه نگه داشته شود.
+
+پیشنهادِ فنی: یک hopِ جدیدِ **WireGuard** در همین اپ (کنارِ Psiphon) که کانفیگِ WARP یا Proton را
+بگیرد؛ زیرساختِ hop از قبل هست و کارِ اصلی، تبدیلِ `.conf` به outboundِ `wireguard` در
+`XrayConfigBuilder` است. تصمیمِ ساختش با کاربر است (در پاسخِ همین چرخه پرسیده شد).

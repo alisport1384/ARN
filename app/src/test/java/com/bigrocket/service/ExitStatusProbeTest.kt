@@ -131,6 +131,25 @@ class ExitStatusProbeTest {
         assertEquals("—", snapshot.latencyText)
     }
 
+    /**
+     * The exact bug the user reported: the strip showed a small ms while no site would open.
+     * A SOCKS5 CONNECT is acknowledged as soon as the local edge connection is up, so a probe
+     * that stops there always "succeeds" on a dead chain. It must fail here instead.
+     */
+    @Test
+    fun `a chain that accepts the connection but never answers is not reported as healthy`() {
+        silent = true
+        val port = fakeSocksServer("""{"countryCode":"BG"}""")
+        val snapshot = ExitStatusProbe.measure("127.0.0.1", port, timeoutMs = 700)
+        assertNull("a dead chain must not produce a number", snapshot.latencyMs)
+        assertNotNull("and the reason must be recorded", snapshot.note)
+        assertTrue(
+            snapshot.note!!,
+            snapshot.note!!.contains("no end-to-end response") || snapshot.note!!.contains("closed without"),
+        )
+        assertEquals("—", snapshot.latencyText)
+    }
+
     @Test
     fun `the location is cached so a five second refresh does not hammer the endpoint`() {
         val body = """{"status":"success","country":"Germany","countryCode":"DE","city":"Frankfurt am Main"}"""
@@ -152,6 +171,8 @@ class ExitStatusProbeTest {
     // ---- fakes -----------------------------------------------------------------------------
 
     /** A SOCKS5 server that accepts every CONNECT and answers with [httpBody], counting geo hits. */
+    @Volatile private var silent = false
+
     private fun fakeSocksServer(httpBody: String): Int {
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         closables.add(AutoCloseable { runCatching { server.close() } })
@@ -177,21 +198,29 @@ class ExitStatusProbeTest {
             output.flush()
 
             val request = readN(input, 4)
-            when (request[3].toInt() and 0xFF) {
-                0x01 -> readN(input, 4)
-                0x03 -> readN(input, readN(input, 1)[0].toInt() and 0xFF)
-                0x04 -> readN(input, 16)
+            val host = when (request[3].toInt() and 0xFF) {
+                0x01 -> readN(input, 4).joinToString(".") { (it.toInt() and 0xFF).toString() }
+                0x03 -> String(readN(input, readN(input, 1)[0].toInt() and 0xFF))
+                0x04 -> "v6"
+                else -> "?"
             }
-            val port = readN(input, 2)
-            val destinationPort = ((port[0].toInt() and 0xFF) shl 8) or (port[1].toInt() and 0xFF)
+            readN(input, 2) // destination port: any is fine, the host says what is wanted
 
-            // CONNECT succeeded: BND.ADDR = 0.0.0.0, BND.PORT = 0
+            // CONNECT always "succeeds" - that is exactly the trap this probe must not fall for.
             output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
 
-            if (destinationPort == 80) {
+            if (silent) {
+                // Accept the handshake, answer nothing: a chain that is up but dead.
+                Thread.sleep(2_000)
+                return@runCatching
+            }
+
+            readHttpRequest(input)
+            if (host == "www.gstatic.com") {
+                output.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+            } else {
                 geoRequests?.invoke(Unit)
-                val requestLine = readHttpRequest(input)
                 val body = httpBody.toByteArray()
                 output.write(
                     (
@@ -200,10 +229,8 @@ class ExitStatusProbeTest {
                         ).toByteArray(),
                 )
                 output.write(body)
-                output.flush()
-                check(requestLine.contains("GET ")) { "expected an HTTP GET" }
             }
-            // The latency probe targets :443 and only needs the handshake; nothing else to do.
+            output.flush()
         }
         runCatching { client.close() }
     }

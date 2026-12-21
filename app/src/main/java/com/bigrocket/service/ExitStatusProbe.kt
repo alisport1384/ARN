@@ -14,9 +14,12 @@ import java.net.Socket
  *    the chain entry's SOCKS5 listener. Nobody else knows the exit: the local config names a
  *    Cloudflare edge, the CDN decides the country, and the Psiphon hop moves it again. Asking
  *    from inside the tunnel is the only honest answer.
- *  - **latency**: the elapsed time of a SOCKS5 CONNECT to `1.1.1.1:443`, i.e. a real end-to-end
- *    TCP handshake through the exit (RTT to the exit plus the exit's own RTT). A local ping would
- *    measure the phone's Wi-Fi and say nothing about the chain.
+ *  - **latency**: time from "request sent" to "first response byte" of a tiny HTTP request that
+ *    travels the whole chain and comes back. It used to time the SOCKS5 CONNECT instead, and that
+ *    was wrong in a way a user noticed immediately: with a vless/ws chain the client can only
+ *    report success once the WebSocket to the CDN edge is up, NOT once the far end has connected,
+ *    so the strip showed 5-9 ms for an exit in Bulgaria while pages did not load at all. A number
+ *    that stays small while the connection is dead is worse than no number.
  *
  * COST CONTROL (it runs every few seconds while the user is on this screen):
  *  - the location is cached and re-resolved at most once a minute - it changes when the exit
@@ -33,8 +36,10 @@ object ExitStatusProbe {
     private const val GEO_PATH = "/json/?fields=status,country,countryCode,city,query"
     private val GEO_HOSTS = listOf("ip-api.com", "ipinfo.io")
     private const val GEO_IPINFO_PATH = "/json"
-    private const val LATENCY_HOST = "1.1.1.1"
-    private const val LATENCY_PORT = 443
+    /** A captive-portal-style 204 endpoint: the smallest possible complete round trip. */
+    private const val TTFB_HOST = "www.gstatic.com"
+    private const val TTFB_PATH = "/generate_204"
+    private const val HTTP_PORT = 80
     private const val LOCATION_TTL_MS = 60_000L
 
     data class Snapshot(
@@ -69,11 +74,9 @@ object ExitStatusProbe {
         val now = System.currentTimeMillis()
         var note: String? = null
 
-        // 1) latency - always measured, it is the number that changes every few seconds.
+        // 1) latency - one complete request/response through the chain, timed to the first byte.
         val latency = runCatching {
-            val started = System.currentTimeMillis()
-            socksConnect(entryHost, entryPort, LATENCY_HOST, LATENCY_PORT, timeoutMs).use { }
-            System.currentTimeMillis() - started
+            timeToFirstByte(entryHost, entryPort, TTFB_HOST, TTFB_PATH, timeoutMs)
         }.getOrElse { error ->
             note = describe(error)
             null
@@ -103,7 +106,11 @@ object ExitStatusProbe {
         if (snapshot.note != null) {
             if (lastLoggedFailure != snapshot.note) {
                 lastLoggedFailure = snapshot.note
-                AppLogger.log("ExitProbe", "probe failed: ${snapshot.note}")
+                AppLogger.log(
+                    "ExitProbe",
+                    "no end-to-end answer through the tunnel (${snapshot.note}) - " +
+                        "the chain can still accept local connections while nothing gets through",
+                )
             }
             return
         }
@@ -120,10 +127,45 @@ object ExitStatusProbe {
 
     @Volatile private var lastLoggedLocation: String? = null
 
-    private fun describe(error: Throwable): String = when (error) {
-        is java.net.SocketTimeoutException -> "timeout"
-        is java.net.ConnectException -> "entry refused the connection"
-        is java.io.IOException -> error.message ?: error.javaClass.simpleName
+    /**
+     * Milliseconds from sending the request to receiving the first byte of the answer.
+     *
+     * This is the only measurement that cannot lie about a dead chain: the SOCKS reply arrives
+     * as soon as the local edge connection is up, but a byte can only come back if the far end
+     * really connected, carried the request and answered it.
+     */
+    private fun timeToFirstByte(
+        entryHost: String,
+        entryPort: Int,
+        host: String,
+        path: String,
+        timeoutMs: Int,
+    ): Long = socksConnect(entryHost, entryPort, host, HTTP_PORT, timeoutMs).use { socket ->
+        socket.soTimeout = timeoutMs
+        val started = System.currentTimeMillis()
+        val out = socket.getOutputStream()
+        out.write(
+            (
+                "GET $path HTTP/1.1\r\n" +
+                    "Host: $host\r\n" +
+                    "User-Agent: BigRocket\r\n" +
+                    "Connection: close\r\n\r\n"
+                ).toByteArray(),
+        )
+        out.flush()
+        val first = socket.getInputStream().read()
+        if (first < 0) throw java.io.EOFException("the tunnel closed without a response")
+        System.currentTimeMillis() - started
+    }
+
+    /** Distinguishes "the local entry is gone" from "the chain swallowed the request". */
+    private fun describe(error: Throwable): String = when {
+        error is java.net.ConnectException -> "entry refused the connection"
+        error is java.net.SocketTimeoutException -> "no end-to-end response before the timeout"
+        error is java.io.EOFException -> "the tunnel closed without a response"
+        error is java.io.IOException && error.message?.contains("SOCKS5 CONNECT failed") == true ->
+            error.message ?: "SOCKS5 CONNECT failed"
+        error is java.io.IOException -> error.message ?: error.javaClass.simpleName
         else -> error.javaClass.simpleName
     }
 
@@ -153,7 +195,7 @@ object ExitStatusProbe {
         host: String,
         path: String,
         timeoutMs: Int,
-    ): String = socksConnect(entryHost, entryPort, host, 80, timeoutMs).use { socket ->
+    ): String = socksConnect(entryHost, entryPort, host, HTTP_PORT, timeoutMs).use { socket ->
         socket.soTimeout = timeoutMs
         val out: OutputStream = socket.getOutputStream()
         out.write(

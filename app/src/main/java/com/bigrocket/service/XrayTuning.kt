@@ -55,8 +55,8 @@ data class XrayTuning(
      * class exists to remove) must never reach the config.
      */
     fun normalized(): XrayTuning {
-        val primary = normalizeDns(dnsUrl) ?: DEFAULT_DNS_URL
-        val fallback = normalizeDns(fallbackDnsUrl)
+        val primary = migrateLegacyDoh(normalizeDns(dnsUrl) ?: DEFAULT_DNS_URL)
+        val fallback = normalizeDns(fallbackDnsUrl)?.let { migrateLegacyDoh(it) }
         return copy(
             dnsUrl = primary,
             // Two identical servers are not a fallback, they are one server asked twice.
@@ -65,8 +65,39 @@ data class XrayTuning(
     }
 
     companion object {
-        const val DEFAULT_DNS_URL = "https://1.1.1.1/dns-query"
-        const val DEFAULT_FALLBACK_DNS_URL = "https://8.8.8.8/dns-query"
+        /**
+         * DoH endpoints are addressed by NAME, not by literal IP.
+         *
+         * A field log settled this: with `https://1.1.1.1/dns-query` in the config, the core
+         * logged `x509: cannot validate certificate for 1.1.1.1 because it doesn't contain any IP
+         * SANs` 67 times and `context deadline exceeded` 83 times in one session - the DoH ride
+         * goes through the same fronted transport as everything else, and what answers a literal
+         * IP there can be an edge that has no matching certificate. The hostname form sends SNI,
+         * so verification has something to check, and the four Cloudflare addresses are simply
+         * not the only way to reach the same resolver.
+         */
+        const val DEFAULT_DNS_URL = "https://cloudflare-dns.com/dns-query"
+        const val DEFAULT_FALLBACK_DNS_URL = "https://dns.google/dns-query"
+
+        /**
+         * Rewrites the old literal-IP DoH endpoints to their hostname equivalents.
+         *
+         * Purely textual and total: anything it does not recognise comes back unchanged, so a
+         * user's own resolver is never replaced by a guess.
+         */
+        fun migrateLegacyDoh(url: String): String {
+            val lower = url.lowercase()
+            if (!lower.startsWith("https://")) return url
+            val host = lower.substring("https://".length).substringBefore('/').substringBefore(':')
+            val replacement = when (host) {
+                "1.1.1.1", "1.0.0.1" -> "https://cloudflare-dns.com/dns-query"
+                "8.8.8.8", "8.8.4.4" -> "https://dns.google/dns-query"
+                "9.9.9.9", "149.112.112.112" -> "https://dns.quad9.net/dns-query"
+                "94.140.14.14", "94.140.15.15" -> "https://dns.adguard-dns.com/dns-query"
+                else -> return url
+            }
+            return replacement
+        }
         const val DEFAULT_BLOCK_UDP = true
 
         /**
