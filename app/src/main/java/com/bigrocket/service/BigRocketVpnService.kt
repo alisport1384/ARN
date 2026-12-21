@@ -66,6 +66,18 @@ import studio.cluvex.aether.core.TunnelConfig
  */
 class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
 
+    /**
+     * One snapshot of every stage that can move the chain entry, so the readiness collector
+     * stays a single `combine` with one destructuring instead of nested pairs. Adding the
+     * Proton exit to the chain is exactly one field here.
+     */
+    private data class Readiness(
+        val aether: Boolean,
+        val xray: Boolean,
+        val psiphon: Boolean,
+        val proton: Boolean,
+    )
+
     companion object {
         const val ACTION_STOP = "com.bigrocket.service.STOP"
         // New: lets the notification (or anything outside the app) request a
@@ -271,10 +283,15 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         override fun carriedBytes(): Long = TrafficStats.snapshotBytes()
 
         override suspend fun probeChain(): Boolean {
-            // The listener the TUN traffic actually enters through (see currentChainState).
-            val port = when (EmbeddedAetherRuntime.readUpstreamChoice(applicationContext)) {
-                EmbeddedAetherRuntime.UpstreamChoice.XRAY,
-                EmbeddedAetherRuntime.UpstreamChoice.AETHER_XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
+            // The listener the TUN traffic actually enters through (see
+            // applyUpstreamModeLocked) - the Proton exit first, because it outranks the
+            // chain's own entry while it is live.
+            val port = when {
+                AetherEntry.protonLive -> AetherEntry.protonPort
+                EmbeddedAetherRuntime.readUpstreamChoice(applicationContext) ==
+                    EmbeddedAetherRuntime.UpstreamChoice.XRAY ||
+                    EmbeddedAetherRuntime.readUpstreamChoice(applicationContext) ==
+                    EmbeddedAetherRuntime.UpstreamChoice.AETHER_XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
                 // Aether's chain entry, which is 1821 while the Psiphon stage is live.
                 else -> AetherEntry.tcpPort
             }
@@ -369,9 +386,22 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                 EmbeddedAetherRuntime.trafficReady,
                 EmbeddedXrayRuntime.trafficReady,
                 XrayPsiphonHop.ready,
-            ) { aetherReady, xrayReady, psiphonReady -> Triple(aetherReady, xrayReady, psiphonReady) }
-                .collectLatest { (aetherReady, xrayReady, psiphonReady) ->
-                    onChainReadinessChanged(aetherReady, xrayReady)
+                ProtonEgress.ready,
+            ) { aetherReady, xrayReady, psiphonReady, protonReady ->
+                Readiness(aetherReady, xrayReady, psiphonReady, protonReady)
+            }
+                .collectLatest { state ->
+                    val aetherReady = state.aether
+                    val psiphonReady = state.psiphon
+                    val protonReady = state.proton
+                    onChainReadinessChanged(aetherReady, state.xray)
+                    // The Proton exit is the OUTERMOST transport and outranks every other
+                    // entry, so it is applied first and cleared last: while it is live, its
+                    // listener is where traffic must enter (AetherEntry.updateProton).
+                    if (protonReady != AetherEntry.protonLive) {
+                        AetherEntry.updateProton(protonReady)
+                        refreshUpstreamModeForEntryChange()
+                    }
                     // The Xray-chain Psiphon stage publishes readiness only once
                     // it has a real tunnel (XrayPsiphonHop.ready); the chain
                     // entry may move to the client's port (1821) only then, and
@@ -435,14 +465,20 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     private fun currentChainState(
         aetherReady: Boolean = EmbeddedAetherRuntime.isTrafficReady(),
         xrayReady: Boolean = EmbeddedXrayRuntime.isTrafficReady(),
-    ): Pair<UpstreamMode, Boolean> = when (EmbeddedAetherRuntime.readUpstreamChoice(applicationContext)) {
-        EmbeddedAetherRuntime.UpstreamChoice.NONE -> UpstreamMode.NONE to false
-        EmbeddedAetherRuntime.UpstreamChoice.AETHER -> UpstreamMode.AETHER to aetherReady
-        EmbeddedAetherRuntime.UpstreamChoice.XRAY -> UpstreamMode.XRAY to xrayReady
-        EmbeddedAetherRuntime.UpstreamChoice.AETHER_XRAY ->
-            UpstreamMode.XRAY to (aetherReady && xrayReady)
-        EmbeddedAetherRuntime.UpstreamChoice.XRAY_AETHER ->
-            UpstreamMode.AETHER to (aetherReady && xrayReady)
+    ): Pair<UpstreamMode, Boolean> {
+        val chain = when (EmbeddedAetherRuntime.readUpstreamChoice(applicationContext)) {
+            EmbeddedAetherRuntime.UpstreamChoice.NONE -> UpstreamMode.NONE to false
+            EmbeddedAetherRuntime.UpstreamChoice.AETHER -> UpstreamMode.AETHER to aetherReady
+            EmbeddedAetherRuntime.UpstreamChoice.XRAY -> UpstreamMode.XRAY to xrayReady
+            EmbeddedAetherRuntime.UpstreamChoice.AETHER_XRAY ->
+                UpstreamMode.XRAY to (aetherReady && xrayReady)
+            EmbeddedAetherRuntime.UpstreamChoice.XRAY_AETHER ->
+                UpstreamMode.AETHER to (aetherReady && xrayReady)
+        }
+        // A live Proton exit is a working chain by itself: it is the outer transport, so the
+        // stages above it being mid-restart must not be read as "no traffic".
+        if (chain.first == UpstreamMode.NONE) return chain
+        return chain.first to (chain.second || AetherEntry.protonLive)
     }
 
     /**
@@ -540,9 +576,12 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
          * listener is momentarily not listening, new connections fail fast and apps retry -
          * a handful of flows - instead of all of them dying at once.
          */
+        // A live Proton exit counts as ready on its own: it is a transport of its own, so
+        // holding the TUN back until Aether/Xray verify would leave the user with a working
+        // WireGuard exit and no traffic.
         val wantHev = HevTunnel.isAvailable() &&
             chainMode != UpstreamMode.NONE &&
-            (chainReady || usingHevEngine)
+            (chainReady || usingHevEngine || AetherEntry.protonLive)
         // hev forwards everything to exactly ONE local SOCKS target - the entry point
         // of the active chain: Xray's listener for both Xray chains, Aether's otherwise.
         //  For the Xray-outermost chains the hop sits IN FRONT of Xray: its listener is the
@@ -550,7 +589,10 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         //  chain working but exiting through the user's outbound instead of Psiphon - the
         //  switch would look broken while every stage was healthy (same trap as AetherEntry's
         //  doc describes for the Aether chain).
+        // The Proton exit outranks everything: it is a transport of its own (WireGuard to
+        // Proton's peer), so its listener IS the chain entry while it is live.
         val chainEntryPort = when {
+            AetherEntry.protonLive -> AetherEntry.protonPort
             chainMode == UpstreamMode.XRAY && AetherEntry.xrayPsiphonLive ->
                 AetherEntry.xrayPsiphonPort
             chainMode == UpstreamMode.XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
@@ -1077,6 +1119,58 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
                 stopAetherIfRunning("choice=NONE")
                 stopXrayPsiphonIfRunning("choice=NONE")
             }
+        }
+        // Independent of which chain was chosen: the Proton exit is its own transport, so it
+        // is reconciled after the stages above (and tears itself down for NONE).
+        ensureProtonExit(choice)
+    }
+
+    /**
+     * Starts, restarts or stops the Proton exit to match the saved switch.
+     *
+     * The exit is an Xray core with a WireGuard outbound (see [ProtonEgress]), and its
+     * listener replaces the chain entry while it is live - it outranks both the Aether entry
+     * and the Xray-chain Psiphon client ([AetherEntry.updateProton]).
+     *
+     * Ordering rules that matter:
+     *  - the chain stages are started FIRST (this runs after applyUpstreamChoice's `when`),
+     *    so a slow/blocked exit never delays the tunnel the user already had;
+     *  - the entry only moves once [ProtonEgress.isReady], never on "armed";
+     *  - arming Proton disarms the Psiphon stage in the UI and in [ProtonHop.write], and any
+     *    client left over from the other mechanism is stopped here as well - two exits at once
+     *    would halve throughput and make the exit country impossible to reason about.
+     */
+    private fun ensureProtonExit(choice: EmbeddedAetherRuntime.UpstreamChoice) {
+        val settings = ProtonHop.effective(applicationContext, choice)
+        if (!settings.enabled) {
+            if (ProtonEgress.isRunning()) ProtonEgress.stop("proton switch off")
+            if (AetherEntry.protonLive) {
+                AetherEntry.updateProton(false)
+                refreshUpstreamModeForEntryChange()
+            }
+            return
+        }
+        if (!settings.configured) {
+            AppLogger.log(
+                "VpnService",
+                "proton switch is on but no profile is saved - nothing to start (paste the .conf)",
+            )
+            return
+        }
+        // One exit at a time: the client-based Psiphon stage must not keep port 1821 while
+        // Proton owns the entry.
+        if (XrayPsiphonHop.isRunning()) {
+            XrayPsiphonHop.stop("proton exit armed")
+            AetherEntry.updateXrayPsiphon(false)
+        }
+        if (ProtonEgress.needsRestart(applicationContext)) {
+            AppLogger.log("VpnService", "applyUpstreamChoice: starting the proton exit (${ProtonHop.describe(settings)})")
+            ProtonEgress.start(applicationContext)
+        }
+        val live = ProtonEgress.isReady()
+        if (live != AetherEntry.protonLive) {
+            AetherEntry.updateProton(live)
+            refreshUpstreamModeForEntryChange()
         }
     }
 
@@ -1686,10 +1780,12 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
     private fun forensicsStateSnapshot(): String {
         val (mode, ready) = currentChainState()
         val hevTraffic = if (usingHevEngine) HevTunnel.traffic() else null
-        val entry = when (mode) {
-            UpstreamMode.XRAY -> if (AetherEntry.xrayPsiphonLive) AetherEntry.xrayPsiphonPort else EmbeddedXrayRuntime.SOCKS_PORT
-            UpstreamMode.AETHER -> AetherEntry.tcpPort
-            UpstreamMode.NONE -> -1
+        val entry = when {
+            AetherEntry.protonLive -> AetherEntry.protonPort
+            mode == UpstreamMode.XRAY && AetherEntry.xrayPsiphonLive -> AetherEntry.xrayPsiphonPort
+            mode == UpstreamMode.XRAY -> EmbeddedXrayRuntime.SOCKS_PORT
+            mode == UpstreamMode.AETHER -> AetherEntry.tcpPort
+            else -> -1
         }
         return buildString {
             append("mode=$mode ready=$ready engine=")
@@ -1775,6 +1871,10 @@ class BigRocketVpnService : VpnService(), NetworkMonitor.NetworkStateListener {
         // active (Xray rides on Aether in AETHER_XRAY, Aether rides on Xray in
         // XRAY_AETHER) - the whole chain is coming down, so inter-stage order is moot.
         EmbeddedXrayRuntime.stop()
+        // The Proton exit is an Xray core of its own, so it comes down here too - never
+        // earlier, never somewhere else (it holds no TUN fd of its own).
+        ProtonEgress.stop("vpn teardown")
+        AetherEntry.updateProton(false)
         // Ensure Aether state is properly reset when VPN stops
         EmbeddedAetherRuntime.stop(applicationContext)
     }

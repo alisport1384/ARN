@@ -847,6 +847,113 @@
                     android:textColor="@color/br_text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="16dp"
+                android:layout_marginBottom="12dp"
+                android:background="@color/br_text_dim" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:text="مرحله Proton (اختیاری)"
+                android:textColor="@color/br_text_muted"
+                android:textSize="12sp" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switchProtonHop"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:checked="false"
+                android:fontFamily="sans-serif-medium"
+                android:text="خروجی از Proton (WireGuard رایگان)"
+                android:textColor="@color/br_text_primary"
+                android:textSize="14sp"
+                app:switchPadding="10dp" />
+
+            <TextView
+                android:id="@+id/tvProtonHopStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="خاموش — ترافیک از مسیر بالا خارج می‌شود"
+                android:textColor="@color/br_text_muted"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/protonConfigRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvProtonConfigInfo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="کانفیگ Proton ثبت نشده است."
+                    android:textColor="@color/br_text_muted"
+                    android:textSize="11sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnProtonConfig"
+                        android:layout_width="0dp"
+                        android:layout_height="44dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_br_button"
+                        android:fontFamily="sans-serif-medium"
+                        android:foreground="?android:attr/selectableItemBackground"
+                        android:stateListAnimator="@null"
+                        android:text="چسباندن کانفیگ Proton"
+                        android:textAllCaps="false"
+                        android:textColor="@color/white"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/btnProtonSpeedTest"
+                        android:layout_width="0dp"
+                        android:layout_height="44dp"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_br_subsurface"
+                        android:fontFamily="sans-serif-medium"
+                        android:foreground="?android:attr/selectableItemBackground"
+                        android:stateListAnimator="@null"
+                        android:text="تست سرعت خروجی"
+                        android:textAllCaps="false"
+                        android:textColor="@color/br_text_primary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tvProtonSpeedResult"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text=""
+                    android:textColor="@color/br_text_muted"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="فایل .conf را از account.protonvpn.com (Downloads ← WireGuard configuration) بگیرید. Proton با WireGuard مستقیم از گوشی خارج می‌شود؛ چون تونل Aether/WARP نمی‌تواند WireGuard را حمل کند، تا وقتی این مرحله روشن است خودِ Proton مسیر است — و Psiphon خودکار خاموش می‌شود."
+                    android:textColor="@color/br_text_muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Advanced routing card -->

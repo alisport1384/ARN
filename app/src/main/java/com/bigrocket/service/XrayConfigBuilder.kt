@@ -2,6 +2,7 @@ package com.bigrocket.service
 
 import com.bigrocket.config.ConfigInputParser
 import com.bigrocket.config.ConfigParseException
+import com.bigrocket.config.ProtonWireGuardConfig
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -61,6 +62,9 @@ object XrayConfigBuilder {
 
     /** `blackhole`: dropped on purpose (blocked UDP when [XrayTuning.blockUdp]). */
     const val BLOCK_TAG = "block"
+
+    /** The Proton WireGuard egress of the Proton exit instance ([buildProton]). */
+    const val PROTON_TAG = "proton"
 
     /**
      * Private and link-local ranges, written as CIDRs because geosite/geoip databases are
@@ -147,6 +151,114 @@ object XrayConfigBuilder {
                 ", private ranges -> $DIRECT_TAG",
         )
         return config.toString(2)
+    }
+
+    /**
+     * Builds the runtime config of the **Proton exit**: a loopback SOCKS5 listener whose only
+     * way out is a WireGuard tunnel to the peer in [config].
+     *
+     * ## Why this is a separate instance and not another outbound in [build]
+     *
+     * WireGuard is a layer-3 tunnel spoken over UDP to a fixed peer. It cannot be carried by
+     * a SOCKS5 hop the way Psiphon can (psiphon-tunnel-core has `UpstreamProxyURL`; the
+     * WireGuard outbound dials its peer directly, and Aether's tunnel is TCP-only), so a
+     * Proton exit cannot sit *inside* the Aether/Xray chain: it has to BE the outer transport.
+     * Hence a second core with its own listener - the same shape [build] produces, minus the
+     * user's server and minus `dialerProxy`, because there is nothing to chain through.
+     *
+     * UDP is deliberately routed to [PROTON_TAG] rather than blocked: unlike the Psiphon hop
+     * (which is TCP-only), the WireGuard outbound carries UDP natively, so DNS and QUIC can
+     * leave through Proton's exit like any other packet.
+     *
+     * @param endpointHost the peer address to dial; the caller passes a pre-resolved IP when
+     *                     it could resolve one, so the core never has to look a name up while
+     *                     its own tunnel is the thing that would have to carry the query.
+     */
+    fun buildProton(
+        config: ProtonWireGuardConfig,
+        inboundPort: Int,
+        tuning: XrayTuning = XrayTuning(),
+        endpointHost: String = config.peer.endpointHost,
+    ): String {
+        val effective = tuning.normalized()
+        val peer = JSONObject()
+            .put("publicKey", config.peer.publicKey)
+            .put("endpoint", "$endpointHost:${config.peer.endpointPort}")
+            .put("allowedIPs", JSONArray(config.peer.allowedIps))
+            .put("keepAlive", config.peer.keepaliveSecs)
+        config.peer.presharedKey?.let { psk -> peer.put("preSharedKey", psk) }
+        val settings = JSONObject()
+            .put("secretKey", config.privateKey)
+            .put("address", JSONArray(config.addresses))
+            .put("mtu", config.mtu)
+            // Userspace netstack only: a kernel TUN needs root, which an Android app has not.
+            .put("noKernelTun", true)
+            .put("domainStrategy", "ForceIPv4")
+            .put("peers", JSONArray().put(peer))
+
+        val outbounds = JSONArray()
+            .put(
+                JSONObject()
+                    .put("tag", PROTON_TAG)
+                    .put("protocol", "wireguard")
+                    .put("settings", settings),
+            )
+            .put(
+                JSONObject()
+                    .put("tag", DNS_OUT_TAG)
+                    .put("protocol", "dns")
+                    .put(
+                        "settings",
+                        JSONObject().put(
+                            "rules",
+                            JSONArray().put(JSONObject().put("action", "hijack")),
+                        ),
+                    ),
+            )
+            .put(
+                JSONObject()
+                    .put("tag", BLOCK_TAG)
+                    .put("protocol", "blackhole")
+                    .put("settings", JSONObject().put("response", JSONObject().put("type", "http"))),
+            )
+        val rules = JSONArray()
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("port", "53")
+                    .put("outboundTag", DNS_OUT_TAG),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "udp")
+                    .put("outboundTag", PROTON_TAG),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "field")
+                    .put("network", "tcp")
+                    .put("outboundTag", PROTON_TAG),
+            )
+        val root = JSONObject()
+            .put("log", JSONObject().put("loglevel", "warning"))
+            .put("dns", dnsBlock(effective))
+            .put("inbounds", JSONArray().put(socksInbound(inboundPort, effective)))
+            .put("outbounds", outbounds)
+            .put(
+                "routing",
+                JSONObject().put("domainStrategy", "AsIs").put("rules", rules),
+            )
+            .put("policy", policy())
+        // Key-free operational summary: the peer address is public, no key is ever logged.
+        AppLogger.log(
+            "XrayConfig",
+            "built proton exit: wireguard -> ${config.endpoint} (dial $endpointHost), " +
+                "mtu=${config.mtu}, keepalive=${config.peer.keepaliveSecs}s, " +
+                "inbound=127.0.0.1:$inboundPort (udp on, all traffic -> $PROTON_TAG), " +
+                "dns=${effective.dnsUrl}",
+        )
+        return root.toString(2)
     }
 
     /**
