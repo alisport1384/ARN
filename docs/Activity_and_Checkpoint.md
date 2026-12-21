@@ -804,3 +804,30 @@ StallMonitorTest       ۶ تست OK
 سه خطای واقعی همین‌جا قبل از CI گرفته شد: `byteArrayOf` با Int (نیاز به `toByte()`)،
 `geoRequests.set { }` روی یک property (نیاز به انتساب)، و افتادنِ `MAX_GENERATIONS` در ویرایشِ
 قبلی. پیام: CI نباید اولین کامپایلر باشد.
+
+### ۹.۱۲.۴ رانِ CI و انتشار `b18`
+
+ران `50774441041` (کامیت `eddf8b7`) — حداقل یکی از معماری‌ها زودتر از دیگری تمام شد، ولی هر سه
+job سبز:
+
+```
+armeabi-v7a               success
+arm64-v8a                 success
+Sign & publish both APKs  success
+```
+
+انتشار (قاعدهٔ «یک‌بار»: `versionCode` → ۱۸):
+
+```
+v1.7.0-aether-b18  2026-12-21T10:06:25Z
+  BigRocket-arm64-v8a.apk     46,251,041  sha256:7284edab…   (تازه)
+  BigRocket-armeabi-v7a.apk   45,644,851  sha256:b57ca0c0…   (تازه)
+  SHA256SUMS.txt                    182
+v1.7.0-aether-b17  (بدون تغییر: 261e69f7… / 9ee3eb8d…)
+```
+
+### ۹.۱۲.۵ اگر بعداً خواستی حذفش کنی (استریپ)
+
+حذفِ کامل در چهار جا: ردیفِ `exitStatusRow` در `activity_main.xml`، بلوکِ `updateExitStrip` و سه
+فیلدِ View و `EXIT_REFRESH_MS` در `MainActivity`، و فایلِ `service/ExitStatusProbe.kt` (+ تستش).
+هیچ منطقِ تونل/لاگ به آن وصل نیست.
